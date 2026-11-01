@@ -309,13 +309,19 @@ if (out.code === 0) {
   console.log(`  ✅ 已发布，评论 rpid=${rpid}`)
 
   let verifiedState = -1
+  let verifyBlocked = false
   // 必须匿名查询：带发布者 Cookie 会看到"仅自己可见"的评论，无法识别影子拦截。
   // mode=3 按时间排序，新发的公开评论必然在第一页。
+  // ⚠️ 列表被拦（HTML 反爬页 / code≠0）≠ 列表为空：前者是"验证不可达"，绝不能
+  // 判成假成功，也不能当发送成功（exit 9 = 已发出但无法验证，不计熔断）。
   async function checkPublicOnce() {
     const chkR = await fetch(`https://api.bilibili.com/x/v2/reply/main?type=1&oid=${oid}&mode=3&next=0&plat=1`, {
       headers: { 'user-agent': UA, referer: `https://www.bilibili.com/video/${bvid || ''}/` },
     })
-    const chkJ = await chkR.json()
+    const t = await chkR.text()
+    if (t.trimStart().startsWith('<')) throw new Error('reply-list-blocked(html-anti-crawl)')
+    const chkJ = JSON.parse(t)
+    if (chkJ?.code !== 0) throw new Error(`reply-list-error(code=${chkJ?.code})`)
     return { list: chkJ?.data?.replies ?? [], total: chkJ?.data?.page?.count ?? 0 }
   }
   try {
@@ -344,7 +350,9 @@ if (out.code === 0) {
         const p2R = await fetch(p2Url, {
           headers: { 'user-agent': UA, referer: `https://www.bilibili.com/video/${bvid || ''}/` },
         })
-        const p2J = await p2R.json()
+        const p2T = await p2R.text()
+        if (p2T.trimStart().startsWith('<')) throw new Error('reply-list-blocked(html-anti-crawl)')
+        const p2J = JSON.parse(p2T)
         const p2Hit = (p2J?.data?.replies ?? []).find(r => String(r.rpid) === String(rpid))
         if (p2Hit) {
           verifiedState = Number(p2Hit.state)
@@ -357,12 +365,17 @@ if (out.code === 0) {
         }
       }
       if (attempt === 1) {
-        console.log(`  → 两次都没找到，判定风控假成功 state=${verifiedState}，exit(7)`)
+        console.log(`  → 两次都没找到（列表可达），判定风控假成功 state=${verifiedState}，exit(7)`)
         process.exit(7)
       }
     }
   } catch (e) {
-    console.log(`  [state-check] 验证异常：${String(e.message).slice(0, 100)}`)
+    verifyBlocked = true
+    console.log(`  [state-check] 公开列表不可达，无法验证：${String(e.message).slice(0, 100)}`)
+  }
+  if (verifyBlocked) {
+    console.log(`  ⚠️ 已发出但公开性无法验证（IP 限流/网络异常）→ exit(9)，不判假成功、不计熔断，下轮重试验证`)
+    process.exit(9)
   }
   // once-per-person：记一笔"回过谁"，下次判重用
   if (ONCE && parent && root) {

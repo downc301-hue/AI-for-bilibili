@@ -260,6 +260,11 @@ export async function runTask(task) {
           markFail(taskKey, `${stageLabel} 账号未登录（Cookie 失效）`)
           return { code: result.code, results }
         }
+        if (result.code === 9) {
+          console.error(`⚠️ ${stageLabel} 评论已发出但公开列表不可达，无法验证公开性（IP 限流/网络异常，非假成功）`)
+          markFail(taskKey, `${stageLabel} 已发出但无法验证公开性（exit 9）`)
+          return { code: result.code, results }
+        }
         console.error(`❌ ${stageLabel} 失败 (exit ${result.code})`)
         markFail(taskKey, `${stageLabel} exit ${result.code}`)
         return { code: result.code, results }

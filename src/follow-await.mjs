@@ -1063,6 +1063,7 @@ for (;;) {
               writeGuard(aid, { attempts: Math.max(0, (readGuard(aid).attempts || 0) - 1) })
             } else {
               console.log(`   [WARN] 评论可能失败，exit=${r.exitCode} → 累计失败`)
+              if (r.exitCode === 9) console.log(`   [WARN] exit 9 = 已发出但公开列表不可达（IP 限流/网络），非假成功；计入普通失败`)
               const g = readGuard(aid)
               if ((g.attempts || 0) >= 3) {
                 writeGuard(aid, { blocked: true })

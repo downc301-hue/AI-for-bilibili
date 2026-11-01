@@ -31,6 +31,8 @@
 **运维**
 - 待审队列 4 条过期草稿清空（备份 `pending-replies.json.cleared-20261101`）
 - `.trae/HANDOFF.md` 新增第 0 节"当前运营模式：探针模式"，交接必读
+- **验证不可达区分（exit 9）**：B 站对高频 IP 整机拦截 reply 接口（HTML 反爬页/code≠0），"列表不可达"不再是"假成功"——exit 9 不计熔断、不烧探针；修复 comment.mjs 被拦时错误包被当"空列表"误判 exit 7 的反向 bug
+- **历史复核工具** `tools/recheck-history.mjs`：逐条匿名复核 whale-log 历史记录（翻页覆盖发评时刻才算证据，无证据搁置），可见保留、查不到改判假成功；dry 默认，--go 回写并自动备份
 
 ---
 

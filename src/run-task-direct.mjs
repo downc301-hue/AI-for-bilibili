@@ -174,11 +174,13 @@ async function main() {
       const rpid = j?.data?.rpid_str ?? j?.data?.rpid
       const vs = j._verifiedState ?? null
       const fake = !!j._fakeSuccess
+      const vblocked = !!j._verifyBlocked
       console.log(`   ✅ 带图发送成功！rpid=${rpid} state=${vs ?? '?'} [${memeName}] 0 token 消耗`)
       const outParts = [`code=0`, `rpid=${rpid}`, `meme=${memeName}`]
       if (vs !== null) outParts.push(`[state-check] state=${vs}`)
       result = { code: 0, out: outParts.join('\n'), err: '' }
       if (fake) result.code = 7
+      else if (vblocked) result.code = 9
     } else {
       console.log(`   ⚠️ 带图被拒(${code}: ${msg})，降级纯文字...`)
       result = runBili(['comment', '--oid', aid, '--bvid', bv, '--message', message, '--go', '--auto'])
@@ -190,12 +192,15 @@ async function main() {
   console.log(result.out.split('\n').map(l => '   ' + l).join('\n'))
   if (result.err) console.log(result.err.split('\n').map(l => '   ERR: ' + l).join('\n'))
 
-  if (result.code !== 0 && result.code !== 7) {
+  if (result.code !== 0 && result.code !== 7 && result.code !== 9) {
     console.error(`\n   ❌ 发送失败（exit ${result.code}）`)
     process.exit(result.code)
   } else if (result.code === 7) {
     console.error(`\n   ⚠️ 评论被风控/假成功（exit 7）`)
     process.exit(7)
+  } else if (result.code === 9) {
+    console.error(`\n   ⚠️ 已发出但公开列表不可达，无法验证公开性（exit 9，非假成功，不计熔断）`)
+    process.exit(9)
   }
 }
 

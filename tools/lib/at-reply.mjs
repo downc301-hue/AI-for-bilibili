@@ -294,21 +294,30 @@ export async function sendCommentDirect({ aid, bvid, message, root, parent, pict
     const rpid = String(j.data.rpid_str ?? j.data.rpid)
     // B站评论写入有 1-3s 延迟，且带发布者 Cookie 查询会看到"仅自己可见"的评论，
     // 无法识别影子拦截——必须匿名、按时间排序、重试 3 次，才是真正的公开可见性验证。
+    // ⚠️ 只有"列表可达但查不到"才能判假成功；列表本身被拦（HTML 反爬页/code≠0）是
+    // 验证不可达（IP 限流等），不得误判成假成功——否则探针会被白白烧掉。
     let hitState = -2
+    let gotListing = false
     for (let i = 0; i < 3; i++) {
       try {
         const chk = await fetch(`https://api.bilibili.com/x/v2/reply/main?type=1&oid=${aid}&mode=3&next=0&plat=1`, {
           headers: { 'user-agent': 'Mozilla/5.0' },
         })
-        const chkJ = await chk.json()
-        const pubList = chkJ?.data?.replies ?? []
-        const hit = pubList.find(x => String(x.rpid) === rpid)
-        if (hit) { hitState = Number(hit.state); break }
+        const t = await chk.text()
+        if (!t.trimStart().startsWith('<')) {
+          const chkJ = JSON.parse(t)
+          if (chkJ?.code === 0) {
+            gotListing = true
+            const hit = (chkJ?.data?.replies ?? []).find(x => String(x.rpid) === rpid)
+            if (hit) { hitState = Number(hit.state); break }
+          }
+        }
       } catch {}
       if (i < 2) await new Promise(s => setTimeout(s, 3000))
     }
     j._verifiedState = hitState
-    if (hitState !== 0) j._fakeSuccess = true
+    if (!gotListing) j._verifyBlocked = true
+    else if (hitState !== 0) j._fakeSuccess = true
   }
   return j
 }
