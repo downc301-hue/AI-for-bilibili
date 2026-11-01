@@ -321,6 +321,8 @@ function evtStatusHtml(ev){
   var BS='background:#ff4d4f;color:#fff';
   if(ev.quotaBlocked)return '<span style="background:#722ed1;color:#fff;padding:1px 6px;border-radius:10px;font-size:11px;margin-left:6px">⛔ 限额拦截</span>';
   if(ev.fakeSuccess)return '<span style="background:#ff4d4f;color:#fff;padding:1px 6px;border-radius:10px;font-size:11px;margin-left:6px">⚠️ 风控吞了</span>';
+  // 复核证据比发送时验证更新、更可信（匿名 mode3）——发送时的 verifiedState 可能是审核延迟的误判
+  if(ev.recheck&&ev.recheck.visible===true)return '<span style="background:#52c41a;color:#fff;padding:1px 6px;border-radius:10px;font-size:11px;margin-left:6px" title="匿名复核确认公开可见">✓ 复核可见</span>';
   if(ev.verifiedState!=null){
     if(ev.verifiedState===0)return '<span style="background:#52c41a;color:#fff;padding:1px 6px;border-radius:10px;font-size:11px;margin-left:6px">✓ 公开可见</span>';
     return '<span style="background:#ff4d4f;color:#fff;padding:1px 6px;border-radius:10px;font-size:11px;margin-left:6px">⚠️ 风控吞了</span>';
