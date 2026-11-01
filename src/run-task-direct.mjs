@@ -3,10 +3,49 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { resolveBangumi, parseSeasonId } from '../tools/commands/bangumi.mjs'
 import { pickMeme, uploadMeme, sendCommentDirect } from '../tools/lib/at-reply.mjs'
+import { loadCreds } from '../tools/lib/creds.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(__dirname, '..')
 const BILI_MJS = path.join(ROOT, 'tools', 'bili.mjs')
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+
+// 发评论前先确认当前账号仍处于登录态：Cookie 过期（-101）时直接跳过，
+// 避免"任务看起来执行了、其实一条也没发出去"，也不会污染评论熔断计数。
+// nav 查询放在子进程里执行，避免在主进程里 fetch 后立即 exit 触发 libuv 断言崩溃。
+const NAV_JS = `
+fetch('https://api.bilibili.com/x/web-interface/nav', {
+  headers: {
+    'user-agent': process.env.BILI_UA,
+    referer: 'https://www.bilibili.com/',
+    cookie: process.env.BILI_COOKIE,
+  },
+}).then(r => r.json()).then(j => console.log(JSON.stringify(j))).catch(() => console.log('{}'))
+`
+
+function checkLogin() {
+  let c
+  try { c = loadCreds() } catch (e) {
+    console.log(`   ⚠️ 取不到凭据，跳过登录态预检：${String(e.message).slice(0, 60)}`)
+    return null
+  }
+  const cookie = `SESSDATA=${c.sessdata}; bili_jct=${c.bili_jct}; buvid3=${c.buvid3 || ''}`
+  const r = spawnSync(process.execPath, ['-e', NAV_JS], {
+    encoding: 'utf8', timeout: 30_000,
+    env: { ...process.env, BILI_COOKIE: cookie, BILI_UA: UA },
+  })
+  let j = null
+  try { j = JSON.parse(String(r.stdout || '').trim()) } catch {}
+  if (j && j.code === 0 && j.data?.isLogin) return j.data
+  if (!j) {
+    console.log('   ⚠️ 登录态预检失败（网络异常，照常尝试发送）')
+    return null
+  }
+  console.error(`   ⛔ 当前账号未登录（nav code=${j.code ?? '?'} ${j.message || ''}）`)
+  console.error(`   ⛔ Cookie 已失效，本次抢楼跳过。请到 Web UI → 账号卡片重新扫码/填 Cookie 后重试`)
+  process.exitCode = 8
+  return false
+}
 
 function runBili(args) {
   const result = spawnSync(process.execPath, [BILI_MJS, ...args], {
@@ -47,6 +86,10 @@ async function main() {
   console.log(`   任务: ${task.name}`)
   console.log(`   目标: ${task.targetUrl || '(无)'}`)
 
+  const who = checkLogin()
+  if (who === false) return
+  if (who) console.log(`   👤 账号: ${who.uname} (mid=${who.mid}, level=${who.level_info?.current_level ?? '?'})`)
+
   let bv = ''
   let bangumiInfo = null
 
@@ -75,12 +118,16 @@ async function main() {
     process.exit(1)
   }
 
-  const aid = bvToAid(bv)
+  let aid = String(task.aid || '')
+  if (!aid) {
+    console.log(`   📌 task 未携带 aid，BV→aid 查询（1 次 GET）...`)
+    aid = bvToAid(bv)
+  }
   if (!aid) {
     console.error(`   ❌ BV ${bv} 查不到 aid`)
     process.exit(1)
   }
-  console.log(`   📌 aid=${aid}`)
+  console.log(`   📌 aid=${aid}${task.aid ? ' (task 直传，省 1 次请求)' : ''}`)
 
   const vars = {
     bv,
@@ -101,16 +148,20 @@ async function main() {
 
   let pictures = null
   let memeName = ''
-  try {
-    const meme = pickMeme((task._title || '') + ' ' + message, message)
-    const pic = await uploadMeme(meme.file)
-    if (pic?.img_src) {
-      pictures = pic
-      memeName = meme.name
-      console.log(`   🎨 匹配表情: ${meme.name} (${meme.file}) → 已上传图床`)
+  if (task.noMeme) {
+    console.log(`   🎨 表情包已关闭（noMeme=true）→ 纯文字发送`)
+  } else {
+    try {
+      const meme = pickMeme((task._title || '') + ' ' + message, message)
+      const pic = await uploadMeme(meme.file)
+      if (pic?.img_src) {
+        pictures = pic
+        memeName = meme.name
+        console.log(`   🎨 匹配表情: ${meme.name} (${meme.file}) → 已上传图床`)
+      }
+    } catch (e) {
+      console.log(`   🎨 表情上传失败，降级纯文字：${String(e.message).slice(0, 80)}`)
     }
-  } catch (e) {
-    console.log(`   🎨 表情上传失败，降级纯文字：${String(e.message).slice(0, 80)}`)
   }
 
   let result

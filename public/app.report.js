@@ -78,15 +78,9 @@ function loadDailyReport() {
           node.dataset.href='';
         }
         if (a.tool === 'comment') {
-          let badge = '';
-          if (a.fakeSuccess) {
-            badge = '<span style="background:#ff4d4f;color:#fff;padding:1px 6px;border-radius:10px;font-size:11px;margin-left:6px">⚠️ 风控吞了</span>';
-          } else if (a.verifiedState === 0) {
-            badge = '<span style="background:#52c41a;color:#fff;padding:1px 6px;border-radius:10px;font-size:11px;margin-left:6px">✓ 公开可见</span>';
-          } else if (a.verifiedState === null && a.success) {
-            badge = '<span style="background:#faad14;color:#fff;padding:1px 6px;border-radius:10px;font-size:11px;margin-left:6px">⚠ 未验证</span>';
-          }
-          const noteEl = node.querySelector('.evt-note');
+          var fakeEv = { kind: 'comment', quotaBlocked: false, fakeSuccess: !!a.fakeSuccess, verifiedState: a.verifiedState, success: a.success, exitCode: null };
+          var badge = typeof window.evtStatusHtml === 'function' ? window.evtStatusHtml(fakeEv) : '';
+          var noteEl = node.querySelector('.evt-note');
           noteEl.textContent = note;
           if (badge) noteEl.innerHTML += badge;
         } else {

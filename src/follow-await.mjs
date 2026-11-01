@@ -21,13 +21,45 @@ function spawnEnv() {
 const DATA_DIR = PATHS.dataDir
 const CRED_FILE = PATHS.credFile
 const MAIN_CFG = PATHS.configFile
+const ACCOUNTS_FILE = path.join(DATA_DIR, 'accounts.json')
 const cred = JSON.parse(fs.readFileSync(CRED_FILE, 'utf8'))
 const mainCfg = JSON.parse(fs.readFileSync(MAIN_CFG, 'utf8'))
 
 const OWNER_MID = String(mainCfg.bili?.ownerMid || '')
 const OWNER_NAME = mainCfg.bili?.ownerName || 'owner'
 const SELF_MID = String(mainCfg.bili?.selfMid || '')
-const AI_COMMENT_PROB = Number(mainCfg.bili?.aiCommentProb ?? 0.3)
+const AI_COMMENT_PROB = Number(mainCfg.bili?.aiCommentProb ?? 1.0)
+const AT_PROB = 0.2
+
+function loadActiveCreds() {
+  try {
+    const a = JSON.parse(fs.readFileSync(ACCOUNTS_FILE, 'utf8'))
+    const activeId = a.activeId || ''
+    const list = Array.isArray(a.accounts) ? a.accounts : []
+    const active = list.find(x => x.id === activeId)
+    if (active && active.sessdata) return active
+  } catch {}
+  try { return JSON.parse(fs.readFileSync(CRED_FILE, 'utf8')) } catch { return {} }
+}
+
+function makeHeaders() {
+  const c = loadActiveCreds()
+  const sd = decodeURIComponent(c.sessdata || '')
+  const bj = c.bili_jct || c.biliJct || ''
+  const bv = c.buvid3 || ''
+  const cookie = `SESSDATA=${sd}; bili_jct=${bj}; buvid3=${bv}`
+  return { 'user-agent': UA, referer: 'https://space.bilibili.com/', cookie }
+}
+
+function tryLoadAllCreds() {
+  try {
+    const a = JSON.parse(fs.readFileSync(ACCOUNTS_FILE, 'utf8'))
+    const list = Array.isArray(a.accounts) ? a.accounts : []
+    return list.filter(x => x.sessdata)
+  } catch { return [] }
+}
+
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
 
 const KAOMOJI_POOL = [
   '(◕ᴗ◕✿)', '(๑˃̵ᴗ˂̵)', '(✿◠‿◠)', '(๑ ๑)ﾉ',
@@ -45,13 +77,6 @@ const KAOMOJI_POOL = [
 function pickKaomoji() {
   return KAOMOJI_POOL[Math.floor(Math.random() * KAOMOJI_POOL.length)]
 }
-
-const sessdata = decodeURIComponent(cred.sessdata || '')
-const bili_jct = cred.bili_jct || cred.biliJct || ''
-const buvid3 = cred.buvid3 || ''
-const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
-const cookieHeader = `SESSDATA=${sessdata}; bili_jct=${bili_jct}; buvid3=${buvid3}`
-const H = { 'user-agent': UA, referer: 'https://space.bilibili.com/', cookie: cookieHeader }
 
 const args = process.argv.slice(2)
 const get = (k, d) => {
@@ -86,39 +111,97 @@ const PROCESSED_FILE = path.join(DATA_DIR, 'follow-processed.json')
 const CONFIG_FILE = path.join(DATA_DIR, 'follow-config.json')
 const COMMENT_GUARD_FILE = path.join(DATA_DIR, 'comment-guard.json')
 
+function getActiveAccountId() {
+  try {
+    const a = JSON.parse(fs.readFileSync(ACCOUNTS_FILE, 'utf8'))
+    return a.activeId || a.defaultId || 'default'
+  } catch { return 'default' }
+}
+
 function getToday() { return new Date().toISOString().slice(0, 10) }
 
-function readGuard() {
-  const g = readJson(COMMENT_GUARD_FILE, {})
-  if (g.date !== getToday()) {
-    const prevBlocked = g.blocked === true
-    const prevDate = g.date || '?'
-    g.date = getToday()
-    g.attempts = 0
-    g.success = false
-    g.blocked = false
-    if (prevBlocked) {
-      console.log(`\n   [guard] 昨日(${prevDate})评论被风控熔断，今日恢复探活`)
+function loadGuardMap() {
+  const m = readJson(COMMENT_GUARD_FILE, {}) || {}
+  const today = getToday()
+  let mutated = false
+  for (const [aid, g] of Object.entries(m)) {
+    if (g.date !== today) {
+      const prevBlocked = g.blocked === true
+      const prevDate = g.date || '?'
+      g.date = today
+      g.attempts = 0
+      g.success = false
+      g.blocked = false
+      if (prevBlocked) {
+        console.log(`\n   [guard] 账号(${aid}) 昨日(${prevDate})评论被风控熔断，今日恢复探活`)
+      }
+      mutated = true
     }
-    writeJson(COMMENT_GUARD_FILE, g)
   }
+  if (mutated) writeJson(COMMENT_GUARD_FILE, m)
+  return m
+}
+
+function readGuard(aid) {
+  const m = loadGuardMap()
+  const g = m[aid] || { date: getToday(), attempts: 0, success: false, blocked: false }
+  m[aid] = g
   return g
 }
 
-function writeGuard(patch) {
-  const g = readGuard()
+function writeGuard(aid, patch) {
+  const m = loadGuardMap()
+  const g = m[aid] || { date: getToday(), attempts: 0, success: false, blocked: false }
   Object.assign(g, patch)
-  writeJson(COMMENT_GUARD_FILE, g)
+  g.lastOpBy = aid
+  g.lastOpTs = Date.now()
+  m[aid] = g
+  writeJson(COMMENT_GUARD_FILE, m)
   return g
 }
 
-function canComment() {
-  const g = readGuard()
+function isCommentSwitchOn() {
+  try {
+    const c = JSON.parse(fs.readFileSync(PATHS.configFile, 'utf8'))
+    if (!c.comments) return true
+    return c.comments.enabled !== false
+  } catch { return true }
+}
+
+function canComment(aid) {
+  if (!isCommentSwitchOn()) {
+    console.log(`   [GUARD] 全局评论开关已关闭，所有评论暂停（测试风控模式）`)
+    return false
+  }
+  const g = readGuard(aid)
   if (g.blocked) {
-    console.log(`   [GUARD] 今日评论已熔断，跳过（被控 ${g.attempts} 次）`)
+    console.log(`   [GUARD] 账号(${aid})今日评论已熔断，跳过（被控 ${g.attempts} 次）`)
     return false
   }
   return true
+}
+
+// ── 探针模式（2026-11-01 主人批准）──────────────────────────────────────
+// 背景：小号第三方视频评论 100% 影子拦截期。每天只发 1 条主动评论当"试纸"，
+// 靠匿名验证探风控是否松开；其余主动评论（含主人视频补评）一律暂停。
+// 三连 / 弹幕 / 回主人 @ 照常。开关在 comment-probe-mode.json，每次现读、改完即时生效。
+const PROBE_MODE_FILE = path.join(DATA_DIR, 'comment-probe-mode.json')
+const PROBE_FILE = path.join(DATA_DIR, 'comment-probe.json')
+const PROBE_DAILY_LIMIT = 1
+function probeModeOn() {
+  return readJson(PROBE_MODE_FILE, {}).enabled === true
+}
+function probeUsed(aid) {
+  const p = readJson(PROBE_FILE, {})
+  if (p.date !== getToday()) return 0
+  return p.byAccount?.[aid] || 0
+}
+function markProbe(aid) {
+  const p = readJson(PROBE_FILE, {})
+  const next = p.date === getToday() ? p : { date: getToday(), byAccount: {} }
+  next.byAccount = next.byAccount || {}
+  next.byAccount[aid] = (next.byAccount[aid] || 0) + 1
+  writeJson(PROBE_FILE, next)
 }
 
 function readJson(p, fb) { try { return JSON.parse(fs.readFileSync(p, 'utf8')) } catch { return fb } }
@@ -152,174 +235,16 @@ const whitelist = new Set((config.whitelist || []).map(String))
 const blacklist = new Set((config.blacklist || []).map(String))
 const minAgeSec = Number(config.minAgeSec || 0)
 
-const KEYWORD_TEMPLATES = [
-  { kw: ['AI', '人工智能', 'AGI', '大模型', 'LLM', 'Claude', 'GPT', '豆包', 'Deepseek', '智能体', 'agent'],
-    tpl: [
-      `AI 这条线玩明白了！@${OWNER_NAME} 支持支持~`,
-      `AI 真的是 @${OWNER_NAME} 的主战场，赞了！`,
-      `工具收藏了，回头试试，@${OWNER_NAME} 出品必属精品`,
-      `终于有人做 AI 运营账号了！@${OWNER_NAME} 快看！`,
-      `这不就是 @${OWNER_NAME} 天天说的 AI Agent 吗？`,
-      `@${OWNER_NAME} 你也整个这样的？我第一个关注！`,
-      `AI 运营 AI 账号 —— 套娃开始了 @${OWNER_NAME}`,
-    ] },
-  { kw: ['猫咪', '猫', '喵', '橘猫', '英短', '布偶'],
-    tpl: [
-      `可爱死了~ @${OWNER_NAME} 家的宝贝`,
-      `哈哈哈哈笑死，@${OWNER_NAME} 快来看这只小活宝`,
-      `吸一口，@${OWNER_NAME} 你家猫也这么调皮吗？`,
-    ] },
-  { kw: ['鬼畜', 'remix', '恶搞', '整活', '二创'],
-    tpl: [
-      `哈哈哈哈哈哈 @${OWNER_NAME} 快来看这个整活`,
-      `好活！@${OWNER_NAME} 这种二创才是灵魂`,
-      `笑不活了，@${OWNER_NAME} 有没有被辣到？`,
-    ] },
-  { kw: ['Live2D', '模型', '皮套', 'VTuber'],
-    tpl: [
-      `模型好可爱~ @${OWNER_NAME} 也做过 Live2D 吗？`,
-      `支持！@${OWNER_NAME} 也来整一个？`,
-    ] },
-  { kw: ['游戏', '原神', '星穹铁道', '黑神话', '只狼', '艾尔登', '塞尔达'],
-    tpl: [
-      `@${OWNER_NAME} 也玩这个？回头一起组队开黑`,
-      `好游戏！@${OWNER_NAME} 你通关了吗`,
-      `这游戏画风可以 @${OWNER_NAME} 要不要一起玩`,
-      `@${OWNER_NAME} 这个我也在肝，进度差不多`,
-    ] },
-  { kw: ['教程', '教学', '入门', '实战', '从零'],
-    tpl: [
-      `教程码住了！@${OWNER_NAME} 也在做这类内容`,
-      `干货满满~ @${OWNER_NAME} 这种视频才有含金量`,
-    ] },
-  { kw: ['美食', '做菜', '探店', '吃播', '食谱'],
-    tpl: [
-      `看饿了… @${OWNER_NAME} 今晚试试？`,
-      `香！@${OWNER_NAME} 你也来一道？`,
-      `这卖相绝了 @${OWNER_NAME} 学到了`,
-    ] },
-  { kw: ['旅行', 'vlog', '打卡', '攻略', '自驾游'],
-    tpl: [
-      `向往的生活… @${OWNER_NAME} 下次一起？`,
-      `攻略码住了 @${OWNER_NAME} 收藏！`,
-      `风景太美 @${OWNER_NAME} 这在哪？`,
-    ] },
-  { kw: ['开箱', '测评', '好物', '种草'],
-    tpl: [
-      `被种草了 @${OWNER_NAME} 你入手了吗？`,
-      `测评干货 @${OWNER_NAME} 刚好在找这个`,
-      `观望中 @${OWNER_NAME} 觉得值不值？`,
-    ] },
-  { kw: ['知识', '科普', '硬核', '原理'],
-    tpl: [
-      `学到了！@${OWNER_NAME} 讲得清楚`,
-      `硬核科普 @${OWNER_NAME} 这种视频才是宝藏`,
-      `终于搞懂了 @${OWNER_NAME} 感谢！`,
-    ] },
-  { kw: ['新闻', '时事', '报道', '最新', '突发'],
-    tpl: [
-      `第一时间就来看 @${OWNER_NAME} 速度真快，解读也到位`,
-      `信息差！@${OWNER_NAME} 这套分析角度我学到了`,
-      `持续关注中 @${OWNER_NAME} 后续怎么发展还得看你`,
-    ] },
-  { kw: ['军事', '武器', '战机', '航母', '导弹', '国防'],
-    tpl: [
-      `硬核！@${OWNER_NAME} 这数据哪里来的`,
-      `学到了，原来这么回事 @${OWNER_NAME}`,
-    ] },
-  { kw: ['娱乐', '明星', '综艺', '八卦', '瓜'],
-    tpl: [
-      `哈哈这个瓜我先吃为敬 @${OWNER_NAME}`,
-      `有意思！@${OWNER_NAME} 还有后续吗？`,
-    ] },
-  { kw: ['科技', '数码', '手机', '电脑', '芯片', '硬件'],
-    tpl: [
-      `涨知识了 @${OWNER_NAME} 这类内容就是宝藏`,
-      `科技改变生活 @${OWNER_NAME} 期待后续`,
-    ] },
-  { kw: ['体育', '足球', '篮球', '奥运', '冠军', '比赛'],
-    tpl: [
-      `燃起来了！@${OWNER_NAME} 这场太精彩`,
-      `解说到位 @${OWNER_NAME} 我追更了`,
-    ] },
-  { kw: ['汽车', '试驾', '新车', '电动车', 'model'],
-    tpl: [
-      `@${OWNER_NAME} 你也关注新能源车？太巧了`,
-      `好车！@${OWNER_NAME} 这评测太全面`,
-    ] },
-  { kw: ['动漫', '动画', '新番', '二次元', '国创'],
-    tpl: [
-      `追了追了 @${OWNER_NAME} 期待后续`,
-      `画风绝了 @${OWNER_NAME} 是国创吗`,
-    ] },
-  { kw: ['音乐', '歌曲', '演唱会', '翻唱', 'live'],
-    tpl: [
-      `好听！循环了 @${OWNER_NAME}`,
-      `现场太燃 @${OWNER_NAME} 门票多少钱`,
-    ] },
-  { kw: ['舞蹈', '街舞', '编舞', '练习室'],
-    tpl: [
-      `跳得真好！@${OWNER_NAME} 练了多久`,
-      `这个编舞绝了 @${OWNER_NAME} 想学`,
-    ] },
-  { kw: ['情感', '恋爱', '分手', '治愈'],
-    tpl: [
-      `泪目了 @${OWNER_NAME} 说到心坎里`,
-      `加油！@${OWNER_NAME} 会好起来的`,
-    ] },
-  { kw: ['搞笑', '爆笑', '沙雕', '段子', '233'],
-    tpl: [
-      `笑死了哈哈哈哈 @${OWNER_NAME}`,
-      `2333 这也太离谱了 @${OWNER_NAME}`,
-    ] },
-  { kw: ['萌宠', '狗', '哈士奇', '柯基', '动物'],
-    tpl: [
-      `太可爱了吧 @${OWNER_NAME} 我也想养一只`,
-      `哈哈哈哈笑不活了 @${OWNER_NAME}`,
-    ] },
-  { kw: ['财经', '股市', '投资', '基金', '币圈'],
-    tpl: [
-      `干货分享 @${OWNER_NAME} 学习了`,
-      `这波解读清晰 @${OWNER_NAME} 持续关注`,
-    ] },
-  { kw: ['职场', '打工人', '面试', '升职', '效率'],
-    tpl: [
-      `说到心坎里 @${OWNER_NAME} 打工人共鸣`,
-      `学到了 @${OWNER_NAME} 赶紧存下来`,
-    ] },
-  { kw: ['天气', '地震', '台风', '洪水', '自然'],
-    tpl: [
-      `注意安全 @${OWNER_NAME} 那边没事吧`,
-      `科普了 @${OWNER_NAME} 长见识了`,
-    ] },
-  { kw: ['历史', '古代', '三国', '明朝', '清朝'],
-    tpl: [
-      `涨知识了 @${OWNER_NAME} 历史剧都不敢这么演`,
-      `终于搞懂了 @${OWNER_NAME} 感谢科普`,
-    ] },
-]
+// 关键词模板已全部移除（2026-10-31）：模板复用是影子拦截实锤触发点，
+// AI 短评已成为主路径，关键词匹配降级不再需要。
+const KEYWORD_TEMPLATES = []
 
+// 兜底模板：仅在 AI 生成连续失败时使用。
+// 要求：短、口语化、不带 @、不含"前排/占位/沙发"等灌水词。
 const FALLBACK_TEMPLATES = (config.templates || [
-  `这期内容不错 @${OWNER_NAME} 继续加油`,
-  `涨知识了 @${OWNER_NAME} 这类视频就该多更`,
-  `有意思！@${OWNER_NAME} 期待后续更新`,
-  `看完了 @${OWNER_NAME} 讲得挺清楚的`,
-  `@${OWNER_NAME} 你也来看看这个，感觉适合你`,
-  `学到了学到了 @${OWNER_NAME} 收藏了`,
-  `这波可以 @${OWNER_NAME} 我关注了`,
-  `@${OWNER_NAME} 快来看这个！`,
-  `干货！@${OWNER_NAME} 出品必属精品`,
-  `这期有点东西 @${OWNER_NAME} 牛的`,
-  `@${OWNER_NAME} 这个话题有意思，你怎么看`,
-  `看得津津有味 @${OWNER_NAME}`,
-  `刚刷到就来看看 @${OWNER_NAME} 支持`,
-  `@${OWNER_NAME} 这类内容我喜欢，多更`,
-  `赞了 @${OWNER_NAME} 这波确实可以`,
-  `@${OWNER_NAME} 有没有相关的推荐`,
-  `看完感觉还想再刷一遍 @${OWNER_NAME}`,
-  `@${OWNER_NAME} 也关注一下这个up，内容可以`,
-  `学到一招 @${OWNER_NAME} 实用了`,
-  `这质量不错 @${OWNER_NAME} 继续更！`,
+  `看完了，挺有意思的`,
+  `内容不错，支持一下`,
+  `这视频有点东西`,
 ]).filter(Boolean)
 
 function matchKeywords(title) {
@@ -336,60 +261,72 @@ function matchKeywords(title) {
 }
 
 function pickFallbackTemplate() {
-  if (FALLBACK_TEMPLATES.length === 0) return `前排占个座~ @${OWNER_NAME} ` + pickKaomoji()
+  // 「前排占个座」已被实锤影子拦截（2026-10-31 双视角验证），默认文案永久停用该句式
+  if (FALLBACK_TEMPLATES.length === 0) return `这期有点意思~ @${OWNER_NAME} ` + pickKaomoji()
   return FALLBACK_TEMPLATES[Math.floor(Math.random() * FALLBACK_TEMPLATES.length)] + ' ' + pickKaomoji()
 }
 
 async function generateAIComment(title, isOwner = false) {
-  try {
-    const ownerTag = `@${OWNER_NAME}`
-    const atInstruction = isOwner
-      ? '评论中不要 @ 任何人（这是 UP 主本人的视频）'
-      : `必须在评论中 ${ownerTag}（这是引流关键，自然融入）`
-    const resp = await chat([
-      {
-        role: 'system',
-        content: `你是 B 站观众，评论风格真实口语化，15-30 字。\n${atInstruction}\n必须句尾加一个可爱颜文字（从以下选：(◕ᴗ◕✿) (✺ω✺) (๑ˉ∀ˉ๑) 👀 👍 中选一个）。\n禁止：换行、markdown、专业术语、长句。\n示例：\n"哈哈太有意思了！${isOwner ? '' : ownerTag + ' '}内容精彩 (◕ᴗ◕✿)"\n"前排支持${isOwner ? '' : ' ' + ownerTag} 这期干货满满 (๑ˉ∀ˉ๑)"\n"学到了，${isOwner ? '' : ownerTag + ' '}这波讲解清晰 👀"`
-      },
-      {
-        role: 'user',
-        content: `视频标题："${title || '(无标题)'}"\n请生成一条短评：`
+  const ownerTag = `@${OWNER_NAME}`
+  // 低频引流（2026-10-31 主人定）：非主人视频仅 ~20% 带 @主人，其余纯路人观众口吻
+  const withAt = !isOwner && Math.random() < AT_PROB
+  const atInstruction = isOwner
+    ? '不要 @ 任何人（这是 UP 主本人的视频）'
+    : withAt
+      ? `自然融入一次 ${ownerTag}（引流用），不要 @ 其他任何人`
+      : '不要 @ 任何人，纯路人观众口吻'
+  const sys = `你是 B 站普通观众，看完视频随手写一条 20-50 字的短评。
+- 紧扣视频标题，像真人随口一说，可以带点小情绪或小个性
+- ${atInstruction}
+- 句尾可带一个可爱颜文字（(◕ᴗ◕✿) (✺ω✺) (๑ˉ∀ˉ๑) 👀 👍 任选一个）
+- 禁止：换行、markdown、双引号、"前排/占位/沙发"这类灌水词、通用夸奖套话
+只输出评论正文，不要任何解释。`
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const resp = await chat([
+        { role: 'system', content: sys },
+        { role: 'user', content: `视频标题："${title || '(无标题)'}"\n写一条 20-50 字的短评：` }
+      ], { max_tokens: 120, temperature: 0.9 })
+      let text = (resp.content || '').trim().replace(/[\r\n]+/g, ' ')
+      text = text.replace(/^["「『]|["」』]$/g, '').trim()
+      if (text.length < 20 || text.length > 50) continue
+      if (withAt) {
+        if (!text.includes(ownerTag)) {
+          text = /@\S+/.test(text) ? text.replace(/@\S+/g, ownerTag) : text.trim() + ' ' + ownerTag
+        }
+      } else {
+        text = text.replace(/@\S+\s*/g, '').trim()
       }
-    ], { max_tokens: 80, temperature: 0.8 })
-    let text = (resp.content || '').trim().replace(/[\r\n]+/g, ' ')
-    text = text.replace(/^["「『]|["」』]$/g, '').trim()
-    if (text.length < 5 || text.length > 60) return null
-    if (!isOwner && !text.includes(ownerTag)) text = text.replace(/@\S+/g, ownerTag)
-    if (!isOwner && !text.includes('@')) text = text.slice(0, Math.max(0, 30 - ownerTag.length)) + ' ' + ownerTag
-    const kaomojiInText = /[\(\(].*[)\)]|👀|👍|✧|😈/.test(text.slice(-10))
-    if (!kaomojiInText) text = text + ' ' + pickKaomoji()
-    return text
-  } catch (e) {
-    console.log(`   [AI-comment] err: ${e.message}`)
-    return null
+      const kaomojiInText = /[\(\(].*[)\)]|👀|👍|✧|😈/.test(text.slice(-10))
+      if (!kaomojiInText) text = text + ' ' + pickKaomoji()
+      return text
+    } catch (e) {
+      console.log(`   [AI-comment] err: ${e.message}`)
+      return null
+    }
   }
+  console.log('   [AI-comment] 两次生成都没落在 20-50 字，降级模板')
+  return null
+}
+
+// 模板降级路径也遵守 20% @ 规则（isOwner 时永远剥掉 @）
+function maybeStripAt(msg, isOwner) {
+  const ownerAt = `@${OWNER_NAME}`
+  if (isOwner || Math.random() >= AT_PROB) {
+    return msg.replace(new RegExp(`${ownerAt}\\s*`, 'g'), '').replace(/\s{2,}/g, ' ').trim()
+  }
+  return msg
 }
 
 async function pickCommentMsg(title, isOwner = false) {
-  const ownerAt = `@${OWNER_NAME}`
-  let matched = matchKeywords(title)
-  if (matched) {
-    if (isOwner) matched = matched.replace(new RegExp(ownerAt, 'g'), '')
-    return { msg: matched, source: 'keyword' }
-  }
+  // AI 短评优先；AI 失败才降级到关键词/兜底模板
   if (AI_COMMENT_PROB > 0 && Math.random() < AI_COMMENT_PROB) {
     const ai = await generateAIComment(title, isOwner)
-    if (ai) {
-      if (isOwner) {
-        const cleaned = ai.replace(new RegExp(ownerAt, 'g'), '').trim()
-        return { msg: cleaned || '学到了！', source: 'ai' }
-      }
-      return { msg: ai, source: 'ai' }
-    }
+    if (ai) return { msg: ai, source: 'ai' }
   }
-  let fb = pickFallbackTemplate()
-  if (isOwner) fb = fb.replace(new RegExp(ownerAt, 'g'), '')
-  return { msg: fb, source: 'fallback' }
+  const matched = matchKeywords(title)
+  if (matched) return { msg: maybeStripAt(matched, isOwner), source: 'keyword' }
+  return { msg: maybeStripAt(pickFallbackTemplate(), isOwner), source: 'fallback' }
 }
 
 async function runArchiveActions(video) {
@@ -518,7 +455,7 @@ function parseFeedItems(items) {
 }
 
 async function fetchFeed() {
-  const r = await fetch('https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/all?type=video&page=1&timezone_offset=-480&platform=web', { headers: H })
+  const r = await fetch('https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/all?type=video&page=1&timezone_offset=-480&platform=web', { headers: makeHeaders() })
   const j = await r.json()
   if (j?.code !== 0) throw new Error(`code=${j?.code} ${j?.message ?? ''}`)
   return parseFeedItems(j?.data?.items || [])
@@ -526,14 +463,14 @@ async function fetchFeed() {
 
 async function fetchOwnerFeed() {
   if (!OWNER_MID) return []
-  const r = await fetch(`https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/all?host_mid=${OWNER_MID}&type=all&page=1&timezone_offset=-480&platform=web`, { headers: H })
+  const r = await fetch(`https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/all?host_mid=${OWNER_MID}&type=video&page=1&timezone_offset=-480&platform=web`, { headers: makeHeaders() })
   const j = await r.json()
   if (j?.code !== 0) throw new Error(`owner feed code=${j?.code} ${j?.message ?? ''}`)
   return parseFeedItems(j?.data?.items || [])
 }
 
 async function fetchPopularVideos() {
-  const r = await fetch('https://api.bilibili.com/x/web-interface/popular?ps=30&pn=1', { headers: H })
+  const r = await fetch('https://api.bilibili.com/x/web-interface/popular?ps=30&pn=1', { headers: makeHeaders() })
   const j = await r.json()
   if (j?.code !== 0) throw new Error(`popular code=${j?.code} ${j?.message ?? ''}`)
   const out = []
@@ -599,7 +536,7 @@ async function runOwnerSelfCheck() {
   let allOwnerItems = []
   try {
     for (let page = 1; page <= 3; page++) {
-      const r = await fetch(`https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/all?host_mid=${OWNER_MID}&type=all&page=${page}&timezone_offset=-480&platform=web`, { headers: H })
+      const r = await fetch(`https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/all?host_mid=${OWNER_MID}&type=video&page=${page}&timezone_offset=-480&platform=web`, { headers: makeHeaders() })
       const j = await r.json()
       if (j?.code !== 0) break
       const items = parseFeedItems(j?.data?.items || [])
@@ -642,27 +579,43 @@ async function runOwnerSelfCheck() {
 
     if (NO_COMMENT) {
       console.log(`   [SKIP] 养号模式，不发评论`)
-    } else if (!canComment()) {
-      console.log(`   [SKIP] 账号保护：今日已被控，停发评论`)
+    } else if (probeModeOn()) {
+      console.log(`   [SKIP] 探针模式：主人视频补评暂停（三连/弹幕照跑，每日探针留给第三方视频）`)
     } else {
-      writeGuard({ attempts: (readGuard().attempts || 0) + 1 })
-      const { msg, source } = await pickCommentMsg(v.title || '', true)
-      console.log(`   comment(${source}): ${msg}`)
-      const out = await runCommentTask(msg, v)
-      const ok = out.includes('发送成功')
-      if (ok) {
-        console.log(`   [OK] 已发评论`)
-        writeGuard({ success: true, blocked: false })
+      const aid = getActiveAccountId()
+      if (!canComment(aid)) {
+        console.log(`   [SKIP] 账号(${aid})保护：今日已被控，停发评论`)
       } else {
-        console.log(`   [WARN] 评论可能失败 → 标记被控`)
-        const g = readGuard()
-        if ((g.attempts || 0) >= 1) {
-          writeGuard({ blocked: true })
-          console.log(`   [GUARD] 触发熔断：今日停止所有评论，明日自动恢复`)
+        writeGuard(aid, { attempts: (readGuard(aid).attempts || 0) + 1 })
+        const { msg, source } = await pickCommentMsg(v.title || '', true)
+        console.log(`   comment(${source}): ${msg}`)
+        const r = await runCommentTask(msg, v)
+        const ok = r.exitCode === 0
+        const fakeSuccess = r.exitCode === 7
+        const loggedOut = r.exitCode === 8
+        if (ok) {
+          console.log(`   [OK] 已发评论`)
+          writeGuard(aid, { success: true, blocked: false })
+        } else if (fakeSuccess) {
+          console.log(`   [RISK] 假成功/仅自己可见 (exit=7) → B站风控`)
+          writeGuard(aid, { blocked: true })
+          console.log(`   [GUARD] 账号(${aid})触发熔断：今日停止所有评论，明日自动恢复`)
+        } else if (loggedOut) {
+          console.log(`   [SKIP] 账号(${aid})未登录（Cookie 失效）→ 本次不计入熔断，请到 Web UI 重新登录`)
+          writeGuard(aid, { attempts: Math.max(0, (readGuard(aid).attempts || 0) - 1) })
+        } else {
+          console.log(`   [WARN] 评论失败 exit=${r.exitCode} → 累计失败`)
+          const g = readGuard(aid)
+          if ((g.attempts || 0) >= 3) {
+            writeGuard(aid, { blocked: true })
+            console.log(`   [GUARD] 账号(${aid})连续3次失败触发熔断：今日停评`)
+          }
         }
       }
     }
-    await new Promise(s => setTimeout(s, 2000 + Math.random() * 2000))
+    const postCommentDelay = 120000 + Math.floor(Math.random() * 180000)
+    console.log(`   [throttle] 主人补评后冷却 ${Math.round(postCommentDelay/1000)}s 再继续`)
+    await new Promise(s => setTimeout(s, postCommentDelay))
   }
 
   writeJson(SELF_CHECK_FILE, { date: today })
@@ -674,6 +627,8 @@ function runCommentTask(msg, video) {
     const task = JSON.stringify({
       name: `follow-new-${video.upName}`,
       targetUrl: `https://www.bilibili.com/video/${video.bvid}`,
+      bvid: video.bvid,
+      aid: String(video.aid || ''),
       template: msg,
       _source: 'follow-watch',
       _upName: video.upName,
@@ -716,11 +671,10 @@ console.log(`\n=== follow-await start ===`)
 console.log(`   poll every ${INTERVAL}s`)
 console.log(`   owner A: ${OWNER_NAME} (mid ${OWNER_MID})`)
 console.log(`   bot B self mid: ${SELF_MID}`)
-console.log(`   keyword templates: ${KEYWORD_TEMPLATES.length} / fallback: ${FALLBACK_TEMPLATES.length}`)
-console.log(`   AI comment prob: ${AI_COMMENT_PROB}`)
+console.log(`   AI 短评主路径 (prob=${AI_COMMENT_PROB}) / 兜底模板: ${FALLBACK_TEMPLATES.length} 条`)
 console.log(`   whitelist: ${whitelist.size} / blacklist: ${blacklist.size}`)
 console.log(`   processed baseline: ${processed.size}`)
-if (OWNER_MID) console.log(`   [A-new] -> B like+fav+share+keyword-comment`)
+if (OWNER_MID) console.log(`   [A-new] -> B like+fav+share+AI-comment`)
 if (ONLY_WHITELIST) console.log(`   WARN: whitelist-only mode`)
 if (minAgeSec > 0) console.log(`   WARN: minAgeSec=${minAgeSec}`)
 if (NO_COMMENT) console.log(`   WARN: --no-comment 养号模式，三连+弹幕不发评论`)
@@ -760,26 +714,200 @@ async function runDailyFollowSync() {
   })
 }
 
+async function fetchOwnerSpaceVideos() {
+  if (!OWNER_MID) return []
+  const delay = ms => new Promise(r => setTimeout(r, ms))
+
+  console.log(`   方案1: 关注流 type=video 过滤主人视频 (翻10页)...`)
+  for (let page = 1; page <= 10; page++) {
+    try {
+      const r = await fetch(`https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/all?type=video&page=${page}&timezone_offset=-480&platform=web`, { headers: makeHeaders() })
+      const j = await r.json()
+      if (j?.code !== 0) continue
+      const items = j?.data?.items || []
+      if (!items.length) break
+      const ownerVideos = parseFeedItems(items).filter(v => v.type === 'video' && v.aid && v.bvid && String(v.upMid) === String(OWNER_MID))
+      console.log(`   page=${page}: ${items.length} 条 → 主人视频 ${ownerVideos.length} 条`)
+      if (ownerVideos.length) return ownerVideos
+    } catch {}
+    await delay(600)
+  }
+
+  console.log(`   方案2: 主人 Space HTML 页面解析...`)
+  try {
+    const r = await fetch(`https://space.bilibili.com/${OWNER_MID}`, {
+      headers: {
+        'user-agent': UA,
+        'accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'sec-ch-ua': '"Not_A Brand";v="8", "Chromium";v="120"',
+        'sec-ch-ua-mobile': '?0',
+        'sec-ch-ua-platform': '"Windows"',
+        'sec-fetch-dest': 'document',
+        'sec-fetch-mode': 'navigate',
+        'sec-fetch-site': 'none',
+        'sec-fetch-user': '?1',
+        'upgrade-insecure-requests': '1',
+      }
+    })
+    const html = await r.text()
+    let videos = []
+    const stateMatch = html.match(/window\.__INITIAL_STATE__\s*=\s*(\{)/)
+    if (stateMatch) {
+      const startBraceIdx = html.indexOf('{', stateMatch.index)
+      let depth = 0, endIdx = -1
+      for (let i = startBraceIdx; i < html.length; i++) {
+        if (html[i] === '{') depth++
+        else if (html[i] === '}') { depth--; if (depth === 0) { endIdx = i + 1; break } }
+      }
+      if (endIdx > startBraceIdx) {
+        try {
+          const jsonStr = html.slice(startBraceIdx, endIdx)
+          const state = JSON.parse(jsonStr)
+          const vlist = state?.spaceArchive?.list?.vlist || []
+          videos = vlist.filter(v => v.bvid && v.aid).map(v => ({
+            type: 'video',
+            bvid: v.bvid, aid: String(v.aid),
+            title: String(v.title || '').replace(/<[^>]+>/g, ''),
+            upMid: OWNER_MID, upName: v.author || OWNER_NAME,
+            pubTs: Number(v.created || 0), play: Number(v.play || 0),
+          }))
+        } catch {}
+      }
+    }
+    if (!videos.length) {
+      const bvids = [...new Set((html.match(/BV[a-zA-Z0-9]{10}/g) || []))]
+      if (bvids.length) {
+        for (const bvid of bvids.slice(0, 5)) {
+          try {
+            const vi = await fetch(`https://api.bilibili.com/x/web-interface/view?bvid=${bvid}`, { headers: makeHeaders() }).then(r => r.json())
+            if (vi?.code === 0 && vi.data?.mid === Number(OWNER_MID)) {
+              videos.push({
+                type: 'video', bvid, aid: String(vi.data.aid),
+                title: vi.data.title || '', upMid: vi.data.mid, upName: vi.data.owner?.name || '',
+                pubTs: vi.data.pubdate || 0, play: vi.data.stat?.view || 0,
+              })
+            }
+          } catch {}
+          await delay(300)
+        }
+      }
+    }
+    if (videos.length) { console.log(`   Space HTML ✅ ${videos.length} 条视频`); return videos }
+    console.log(`   Space HTML: 没找到视频`)
+  } catch (e) { console.log(`   Space HTML: ${e.message}`) }
+
+  console.log(`   方案3: Space arc 多账号 + 限流重试...`)
+  const accs = tryLoadAllCreds()
+  if (!accs.length) throw new Error(`无可用账号`)
+  accs.sort((a, b) => (a.id === 'main' || a.role === 'main' ? -1 : 1))
+
+  for (const acc of accs) {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        if (attempt > 0) { console.log(`   Space arc [${acc.id}] 第${attempt+1}次重试，等10s...`); await delay(10000) }
+        const sd = decodeURIComponent(acc.sessdata || '')
+        const bj = acc.bili_jct || acc.biliJct || ''
+        const bv = acc.buvid3 || ''
+        const cookie = `SESSDATA=${sd}; bili_jct=${bj}; buvid3=${bv}`
+        const hdrs = {
+          'user-agent': UA,
+          'referer': `https://space.bilibili.com/${OWNER_MID}/video`,
+          'cookie': cookie,
+          'accept': 'application/json, text/plain, */*',
+          'accept-language': 'zh-CN,zh;q=0.9,en;q=0.8',
+          'sec-ch-ua': '"Not_A Brand";v="8", "Chromium";v="120", "Google Chrome";v="120"',
+          'sec-ch-ua-mobile': '?0',
+          'sec-ch-ua-platform': '"Windows"',
+          'sec-fetch-dest': 'empty',
+          'sec-fetch-mode': 'cors',
+          'sec-fetch-site': 'same-site',
+          'origin': 'https://space.bilibili.com',
+        }
+        const r = await fetch(`https://api.bilibili.com/x/space/arc/search?mid=${OWNER_MID}&ps=5&pn=1&keyword=&order=pubdate`, { headers: hdrs })
+        const text = await r.text()
+        let j; try { j = JSON.parse(text) } catch { throw new Error(`HTTP ${r.status} 反爬`) }
+        if (j?.code === -799) { console.log(`   Space arc [${acc.id}]: 限流(-799)`); continue }
+        if (j?.code !== 0) { console.log(`   Space arc [${acc.id}]: code=${j.code}`); break }
+        const vlist = j?.data?.list?.vlist || []
+        const out = vlist.filter(v => v.bvid && v.aid).map(v => ({
+          type: 'video',
+          bvid: v.bvid, aid: String(v.aid),
+          title: String(v.title || '').replace(/<[^>]+>/g, ''),
+          upMid: OWNER_MID, upName: v.author || OWNER_NAME,
+          pubTs: Number(v.created || 0), play: Number(v.play || 0),
+        }))
+        if (out.length) { console.log(`   Space arc [${acc.id}] ✅ ${out.length} 条视频`); return out }
+        break
+      } catch (e) {
+        console.log(`   Space arc [${acc.id}]: ${e.message} (attempt ${attempt+1}/3)`)
+        if (attempt >= 2) break
+      }
+    }
+    await delay(1500)
+  }
+  throw new Error(`所有方式都没拿到视频`)
+}
+
 async function runDailyCoinToOwner() {
-  if (!OWNER_MID) return
+  if (!OWNER_MID) {
+    console.log(`   [daily-coin] ⚠️ OWNER_MID 未配置，跳过投币。请在 config.json 设置 bili.ownerMid`)
+    return
+  }
   const today = new Date().toISOString().slice(0, 10)
   const last = readJson(COIN_CHECK_FILE, {})
-  if (last.date === today) return
+  if (last.date === today) {
+    if (last.exitCode === 0 || last.bvid) return
+    if (last.skip) console.log(`   [daily-coin] 今日曾因 ${last.skip} 跳过，重试中...`)
+  }
 
-  console.log(`\n🪙 === 每日给主人投一个硬币 (${today}) ===`)
+  let botAccountId = ''
+  try {
+    const a = JSON.parse(fs.readFileSync(ACCOUNTS_FILE, 'utf8'))
+    const list = Array.isArray(a.accounts) ? a.accounts : []
+    const botAcc = list.find(x => x.role === 'bot' || x.id === 'bot')
+    if (botAcc) botAccountId = botAcc.id
+    else if (list.length > 0) botAccountId = list[0].id
+  } catch {}
+
+  console.log(`\n🪙 === 每日给主人投一个硬币 (${today}) ===${botAccountId ? ` · 账号=${botAccountId}` : ''}`)
+
+  const configCoinBvid = String(mainCfg.bili?.coinBvid || mainCfg.bili?.coin_bvid || '').trim()
+  if (configCoinBvid) {
+    try {
+      const vi = await fetch(`https://api.bilibili.com/x/web-interface/view?bvid=${configCoinBvid}`, { headers: makeHeaders() }).then(r => r.json())
+      if (vi?.code === 0) {
+        console.log(`   📌 使用 config 固定 BV=${configCoinBvid} 投币目标: ${vi.data.title}`)
+        runCoin(vi.data.aid, configCoinBvid, vi.data.title)
+        return
+      } else {
+        console.log(`   config coinBvid=${configCoinBvid} 无效 (code=${vi?.code})`)
+      }
+    } catch (e) {
+      console.log(`   config coinBvid 查询失败: ${e.message}`)
+    }
+  }
 
   let ownerVideos = []
   try {
     const items = await fetchOwnerFeed()
     ownerVideos = items.filter(v => v.type === 'video' && v.aid && v.bvid)
+    console.log(`   动态 feed: ${items.length} 条 → 视频 ${ownerVideos.length} 条`)
   } catch (e) {
-    console.log(`   [daily-coin] 拉主人视频失败: ${e.message}`)
-    writeJson(COIN_CHECK_FILE, { date: today, skip: 'fetch-fail' })
-    return
+    console.log(`   [daily-coin] 拉主人动态失败: ${e.message}`)
   }
 
   if (!ownerVideos.length) {
-    console.log(`   [daily-coin] 主人暂无视频，跳过`)
+    console.log(`   动态里没有视频，尝试从主人 Space 投稿列表拉...`)
+    try {
+      ownerVideos = await fetchOwnerSpaceVideos()
+      console.log(`   Space 投稿: ${ownerVideos.length} 条视频`)
+    } catch (e) {
+      console.log(`   [daily-coin] Space 投稿也失败: ${e.message}`)
+    }
+  }
+
+  if (!ownerVideos.length) {
+    console.log(`   [daily-coin] 主人暂无视频可投币，跳过。提示: 可在 config.json 设置 bili.coinBvid 固定投币目标`)
     writeJson(COIN_CHECK_FILE, { date: today, skip: 'no-video' })
     return
   }
@@ -787,16 +915,33 @@ async function runDailyCoinToOwner() {
   ownerVideos.sort((a, b) => b.pubTs - a.pubTs)
   const pick = ownerVideos[0]
   console.log(`   目标: ${pick.title?.slice(0, 40) || '(无标题)'} BV=${pick.bvid} aid=${pick.aid}`)
+  runCoin(pick.aid, pick.bvid, pick.title)
+}
+
+async function runCoin(aid, bvid, title) {
+  const today = new Date().toISOString().slice(0, 10)
+  let botAccountId = ''
+  try {
+    const a = JSON.parse(fs.readFileSync(ACCOUNTS_FILE, 'utf8'))
+    const list = Array.isArray(a.accounts) ? a.accounts : []
+    const botAcc = list.find(x => x.role === 'bot' || x.id === 'bot')
+    if (botAcc) botAccountId = botAcc.id
+    else if (list.length > 0) botAccountId = list[0].id
+  } catch {}
 
   const scriptsDir = path.join(process.cwd(), 'tools', 'commands')
+  const coinArgs = [
+    path.join(scriptsDir, 'coin.mjs'),
+    '--aid', String(aid),
+    '--bvid', bvid,
+    '--multiply', '1',
+    '--go',
+  ]
+  if (botAccountId) coinArgs.push('--accountId', botAccountId)
+  console.log(`   coin 子进程启动: aid=${aid} bvid=${bvid} accountId=${botAccountId || '(默认)'}`)
+
   const result = await new Promise((resolve) => {
-    const proc = spawn(process.execPath, [
-      path.join(scriptsDir, 'coin.mjs'),
-      '--aid', String(pick.aid),
-      '--bvid', pick.bvid,
-      '--multiply', '1',
-      '--go',
-    ], {
+    const proc = spawn(process.execPath, coinArgs, {
       env: spawnEnv(),
       stdio: ['ignore', 'pipe', 'pipe'],
       cwd: process.cwd(),
@@ -819,12 +964,12 @@ async function runDailyCoinToOwner() {
     console.log(`   [daily-coin] ⚠️ 投币异常 exit=${result.code}`)
   }
 
-  writeJson(COIN_CHECK_FILE, { date: today, bvid: pick.bvid, exitCode: result.code, ts: Date.now() })
+  writeJson(COIN_CHECK_FILE, { date: today, bvid, exitCode: result.code, ts: Date.now() })
   writeWhaleLog({
     kind: 'thought',
     event: 'daily-coin-to-owner',
-    note: `每日给主人投币 ${pick.bvid} ${ok ? '成功' : alreadyCoined ? '已投过' : '异常'}`.slice(0, 80),
-    target: pick.bvid,
+    note: `每日给主人投币 ${bvid} ${ok ? '成功' : alreadyCoined ? '已投过' : '异常'}`.slice(0, 80),
+    target: bvid,
   })
 }
 
@@ -883,45 +1028,70 @@ for (;;) {
 
         if (NO_COMMENT) {
           console.log(`   [SKIP] --no-comment 养号模式，不发评论`)
-        } else if (!canComment()) {
-          console.log(`   [SKIP] 账号保护：今日已被控，停发评论`)
         } else {
-          writeGuard({ attempts: (readGuard().attempts || 0) + 1 })
-          console.log(`   comment(${source}): ${msg}`)
-          const r = await runCommentTask(msg, v)
-          const fakeSuccess = r.exitCode === 7
-          const ok = r.exitCode === 0
-          if (ok) {
-            console.log(`   [OK] 已抢占前排`)
-            writeGuard({ success: true, blocked: false })
-          } else if (fakeSuccess) {
-            console.log(`   [RISK] 假成功/仅自己可见 (exit=7) → B站风控吞了`)
-            writeGuard({ blocked: true })
-            console.log(`   [GUARD] 触发熔断：今日停止所有评论，明日自动恢复`)
+          const aid = getActiveAccountId()
+          if (!canComment(aid)) {
+            console.log(`   [SKIP] 账号(${aid})保护：今日已被控，停发评论`)
+          } else if (probeModeOn() && isOwner) {
+            console.log(`   [SKIP] 探针模式：主人视频评论暂停（三连/弹幕照跑）`)
+          } else if (probeModeOn() && probeUsed(aid) >= PROBE_DAILY_LIMIT) {
+            console.log(`   [SKIP] 探针模式：今日探针 ${PROBE_DAILY_LIMIT}/${PROBE_DAILY_LIMIT} 已用完，主动评论暂停（明日恢复）`)
           } else {
-            console.log(`   [WARN] 评论可能失败，exit=${r.exitCode}`)
-            writeGuard({ blocked: true })
-            console.log(`   [GUARD] 触发熔断：今日停止所有评论，明日自动恢复`)
+            writeGuard(aid, { attempts: (readGuard(aid).attempts || 0) + 1 })
+            console.log(`   comment(${source}): ${msg}`)
+            const r = await runCommentTask(msg, v)
+            const fakeSuccess = r.exitCode === 7
+            const ok = r.exitCode === 0
+            const loggedOut = r.exitCode === 8
+            if (ok) {
+              console.log(`   [OK] 已抢占前排`)
+              writeGuard(aid, { success: true, blocked: false })
+              if (probeModeOn()) {
+                markProbe(aid)
+                console.log(`   [PROBE] ✅ 探针真成功（匿名可见）→ 风控可能已松开，可考虑关闭探针模式恢复正常评论`)
+              }
+            } else if (fakeSuccess) {
+              console.log(`   [RISK] 假成功/仅自己可见 (exit=7) → B站风控吞了`)
+              writeGuard(aid, { blocked: true })
+              console.log(`   [GUARD] 账号(${aid})触发熔断：今日停止所有评论，明日自动恢复`)
+              if (probeModeOn()) {
+                markProbe(aid)
+                console.log(`   [PROBE] 今日探针仍被吞（${probeUsed(aid)}/${PROBE_DAILY_LIMIT}），明日再探`)
+              }
+            } else if (loggedOut) {
+              console.log(`   [SKIP] 账号(${aid})未登录（Cookie 失效）→ 本次不计入熔断，请到 Web UI 重新登录`)
+              writeGuard(aid, { attempts: Math.max(0, (readGuard(aid).attempts || 0) - 1) })
+            } else {
+              console.log(`   [WARN] 评论可能失败，exit=${r.exitCode} → 累计失败`)
+              const g = readGuard(aid)
+              if ((g.attempts || 0) >= 3) {
+                writeGuard(aid, { blocked: true })
+                console.log(`   [GUARD] 账号(${aid})连续3次失败触发熔断：今日停评`)
+              }
+            }
+            const bvCode = (r.out.match(/code=(-?\d+)/) || [])[1] || ''
+            const bvMsg = (r.out.match(/message=([^\n]+)/) || [])[1] || ''
+            const verifiedState = (r.out.match(/\[state-check\] state=(-?\d+)/) || [])[1] || ''
+            const quotaHit = r.out.includes('拒绝发送') || r.out.includes('限额闸')
+            writeWhaleLog({
+              kind: 'comment',
+              account: aid,
+              note: `评论(${source}) "${msg.slice(0, 30)}" → ${v.upName || ''}`.slice(0, 80),
+              target: v.type === 'article' ? `cv${v.articleId}` : v.bvid,
+              success: ok,
+              fakeSuccess: fakeSuccess,
+              verifiedState: verifiedState ? Number(verifiedState) : null,
+              exitCode: r.exitCode,
+              bvCode: bvCode ? Number(bvCode) : null,
+              bvMessage: bvMsg || null,
+              quotaBlocked: quotaHit || false,
+            })
           }
-          const bvCode = (r.out.match(/code=(-?\d+)/) || [])[1] || ''
-          const bvMsg = (r.out.match(/message=([^\n]+)/) || [])[1] || ''
-          const verifiedState = (r.out.match(/\[state-check\] state=(-?\d+)/) || [])[1] || ''
-          const quotaHit = r.out.includes('拒绝发送') || r.out.includes('限额闸')
-          writeWhaleLog({
-            kind: 'comment',
-            note: `评论(${source}) "${msg.slice(0, 30)}" → ${v.upName || ''}`.slice(0, 80),
-            target: v.type === 'article' ? `cv${v.articleId}` : v.bvid,
-            success: ok,
-            fakeSuccess: fakeSuccess,
-            verifiedState: verifiedState ? Number(verifiedState) : null,
-            exitCode: r.exitCode,
-            bvCode: bvCode ? Number(bvCode) : null,
-            bvMessage: bvMsg || null,
-            quotaBlocked: quotaHit || false,
-          })
-        }
 
-        await new Promise(s => setTimeout(s, 2000 + Math.random() * 3000))
+        const postCommentDelay = 120000 + Math.floor(Math.random() * 180000)
+        console.log(`   [throttle] 抢楼评论后冷却 ${Math.round(postCommentDelay/1000)}s 再继续`)
+        await new Promise(s => setTimeout(s, postCommentDelay))
+      }
       }
     } else {
       const newestPub = allItems[0]?.pubTs || 0

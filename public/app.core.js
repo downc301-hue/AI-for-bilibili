@@ -31,30 +31,40 @@ document.querySelectorAll('.tab').forEach(function(t){t.onclick=function(){
   if(t.dataset.tab==='creds'&&typeof loadAccounts==='function')loadAccounts();
 }});
 
+function runLogAppend(log, text){
+  var raw=log.dataset.raw||'';
+  raw+=text+'\n';
+  log.dataset.raw=raw;
+  var states=getFilterStates('run-filter-bar');
+  var visible=raw.split('\n').filter(function(l){return l.trim()===''||states[runLogLineCategory(l)]!==false}).join('\n');
+  log.textContent=visible;
+  log.scrollTop=log.scrollHeight;
+}
+
 var btnRun=document.getElementById('btn-run');if(btnRun)btnRun.onclick=async function(){
   var btn=document.getElementById('btn-run');
   var log=document.getElementById('run-log');
   var status=document.getElementById('run-status');
   btn.disabled=true;btn.textContent='运行中...';
   status.className='tag online';status.textContent='运行中';
-  log.textContent='';
+  log.textContent='';log.dataset.raw='';
   var es=new EventSource('/run');
   var started=false;
   es.onmessage=function(e){
     var d=JSON.parse(e.data);
-    if(d.type==='start'){started=true;log.textContent+='分身开始醒来...\n'}
-    else if(d.type==='stdout'){log.textContent+=d.text+'\n';log.classList.add('streaming');log.scrollTop=log.scrollHeight}
-    else if(d.type==='stderr'){log.textContent+='[错误] '+d.text+'\n'}
+    if(d.type==='start'){started=true;runLogAppend(log,'分身开始醒来...')}
+    else if(d.type==='stdout'){runLogAppend(log,d.text);log.classList.add('streaming')}
+    else if(d.type==='stderr'){runLogAppend(log,'[错误] '+d.text)}
     else if(d.type==='done'){
       log.classList.remove('streaming');
-      log.textContent+=('\n完成，退出码: '+d.code+' 于 '+new Date(d.time).toLocaleTimeString()+'\n');
+      runLogAppend(log,'\n完成，退出码: '+d.code+' 于 '+new Date(d.time).toLocaleTimeString());
       status.className=d.code===0?'tag online':'tag offline';
       status.textContent=d.code===0?'完成 (码0)':'退出码 '+d.code;
       btn.disabled=false;btn.textContent='唤醒分身';
       es.close();
     }
   };
-  es.onerror=function(){if(!started){log.textContent='连接失败，检查服务端口\n';btn.disabled=false;btn.textContent='唤醒分身';es.close()}};
+  es.onerror=function(){if(!started){runLogAppend(log,'连接失败，检查服务端口');btn.disabled=false;btn.textContent='唤醒分身';es.close()}};
 };
 
 async function renderDashboard(){
@@ -98,7 +108,8 @@ async function renderDashboard(){
       var t=ev.target||'';
       var targetHtml='';
       if(t){var href='#';if(/^BV/i.test(t))href='https://www.bilibili.com/video/'+t;else if(/^cv/i.test(t))href='https://www.bilibili.com/read/'+t;else if(/^\d+$/.test(t))href='https://www.bilibili.com/video/av'+t;else if(/^https?:\/\//i.test(t))href=t;targetHtml='<a class="evt-target" href="'+href+'" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()">'+t+'</a>';}
-      html+='<div class="diary-event evt-'+(ev.kind||'event')+'" style="cursor:pointer" onclick="this.classList.toggle(\'expanded\')"><div class="evt-body"><div class="evt-head"><span class="evt-time">'+(ev.time||'')+'</span>'+targetHtml+'</div><div class="evt-note">'+(ev.note||'')+'</div></div></div>';
+      var sh=evtStatusHtml(ev);
+      html+='<div class="diary-event evt-'+(ev.kind||'event')+'" style="cursor:pointer" onclick="this.classList.toggle(\'expanded\')"><div class="evt-body"><div class="evt-head"><span class="evt-time">'+(ev.time||'')+'</span>'+targetHtml+'</div><div class="evt-note">'+(ev.note||'')+sh+'</div></div></div>';
     });
     body.innerHTML=html;
   }
@@ -153,6 +164,9 @@ async function loadConfig(){
     fwEl=document.getElementById('fw-wl');if(fwEl)fwEl.value=(fw.whitelist||[]).join(', ');
     fwEl=document.getElementById('fw-bl');if(fwEl)fwEl.value=(fw.blacklist||[]).join(', ');
     fwEl=document.getElementById('fw-templates');if(fwEl)fwEl.value=(fw.templates||[]).join('\n');
+    var csR=await fetch('/api/comments/status').then(function(r){return r.json()}).catch(function(){return {enabled:true}});
+    var csEl=document.getElementById('cs-enabled');
+    if(csEl){csEl.checked=csR.enabled!==false;updateCsHint(csR)}
     var fwStatus=document.getElementById('fw-status');
     if(fwStatus){
       var run=fw.running;var en=fw.enabled;
@@ -273,16 +287,61 @@ var bi=document.getElementById('btn-save-bili');if(bi)bi.onclick=async function(
   alert('B站 Cookie 已保存');location.reload();
 };
 
+function diaryEvtCategory(ev){
+  if(ev.kind==='comment')return 'comment';
+  if(ev.kind==='tool_call'){
+    if(ev.tool==='archive')return 'archive';
+    if(ev.tool==='danmu')return 'danmu';
+    return 'tool';
+  }
+  if(ev.kind==='thought'||ev.kind==='feeling')return 'thought';
+  return 'other';
+}
+
+function runLogLineCategory(text){
+  var t=String(text||'').toLowerCase();
+  if(t.includes('[comment]')||t.includes('guar')||t.includes('评论')||t.includes('replying'))return 'comment';
+  if(t.includes('[archiver]')||t.includes('三连')||t.includes('archive'))return 'archive';
+  if(t.includes('[danmu]')||t.includes('弹幕')||t.includes('danmu'))return 'danmu';
+  if(t.includes('[follow-sync]')||t.includes('[feed]')||t.includes('fetching feed')||t.includes('follow'))return 'tool';
+  if(t.includes('thought')||t.includes('想法'))return 'thought';
+  return 'other';
+}
+
+function getFilterStates(barId){
+  var bar=document.getElementById(barId);
+  if(!bar)return {comment:true,archive:true,danmu:true,tool:true,thought:true,other:true};
+  var states={};
+  bar.querySelectorAll('input[type=checkbox]').forEach(function(cb){states[cb.value]=cb.checked});
+  return states;
+}
+
+function evtStatusHtml(ev){
+  if(ev.kind!=='comment')return '';
+  var BS='background:#ff4d4f;color:#fff';
+  if(ev.quotaBlocked)return '<span style="background:#722ed1;color:#fff;padding:1px 6px;border-radius:10px;font-size:11px;margin-left:6px">⛔ 限额拦截</span>';
+  if(ev.fakeSuccess)return '<span style="background:#ff4d4f;color:#fff;padding:1px 6px;border-radius:10px;font-size:11px;margin-left:6px">⚠️ 风控吞了</span>';
+  if(ev.verifiedState!=null){
+    if(ev.verifiedState===0)return '<span style="background:#52c41a;color:#fff;padding:1px 6px;border-radius:10px;font-size:11px;margin-left:6px">✓ 公开可见</span>';
+    return '<span style="background:#ff4d4f;color:#fff;padding:1px 6px;border-radius:10px;font-size:11px;margin-left:6px">⚠️ 风控吞了</span>';
+  }
+  if(ev.success===true)return '<span style="background:#52c41a;color:#fff;padding:1px 6px;border-radius:10px;font-size:11px;margin-left:6px">✓ 公开可见</span>';
+  if(ev.success===false)return '<span style="background:#888;color:#fff;padding:1px 6px;border-radius:10px;font-size:11px;margin-left:6px">❌ 发送失败</span>';
+  if(ev.exitCode!=null&&ev.exitCode!==0)return '<span style="background:#ff4d4f;color:#fff;padding:1px 6px;border-radius:10px;font-size:11px;margin-left:6px">⚠️ 风控吞了</span>';
+  return '<span style="background:#999;color:#fff;padding:1px 6px;border-radius:10px;font-size:11px;margin-left:6px">· 待验证</span>';
+}
+
 async function loadDiary(){
   var list=document.getElementById('diary-list');
   if(!list)return;
   list.innerHTML='<p class="mini">加载中...</p>';
   try{
-    var KIND_LABEL={wake:'醒来',thought:'想法',feeling:'心情',action:'动作',comment:'评论',summary:'总结',event:'事件'};
+    var KIND_LABEL={wake:'醒来',thought:'想法',feeling:'心情',action:'动作',comment:'评论',summary:'总结',event:'事件',tool_call:'工具调用'};
+    var filterStates=getFilterStates('diary-filter-bar');
     var diary=await fetch('/diary').then(function(r){return r.json()});
     if(!Array.isArray(diary)||diary.length===0){list.innerHTML='<p class="mini">还没有日记，唤醒分身一次就会有了~</p>';return}
     list.innerHTML=diary.slice().reverse().map(function(d){
-      var evts=(d.events||[]).map(function(ev){
+      var evts=(d.events||[]).filter(function(ev){return filterStates[diaryEvtCategory(ev)]!==false}).map(function(ev){
         var cls='evt-'+(ev.kind||'event');
         var label=KIND_LABEL[ev.kind]||ev.kind||'事件';
         var targetHtml='';
@@ -295,6 +354,7 @@ async function loadDiary(){
           else if(/^https?:\/\//i.test(t))href=t;
           targetHtml='<a class="evt-target" href="'+href+'" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()">'+t+'</a>';
         }
+        var statusHtml=evtStatusHtml(ev);
         return '<div class="diary-event '+cls+'" style="cursor:pointer" onclick="this.classList.toggle(\'expanded\')">'+
           '<span class="evt-tag">'+label+'</span>'+
           '<div class="evt-body">'+
@@ -302,20 +362,38 @@ async function loadDiary(){
               '<span class="evt-time">'+(ev.time||'')+'</span>'+
               targetHtml+
             '</div>'+
-            '<div class="evt-note">'+(ev.note||'')+'</div>'+
+            '<div class="evt-note">'+(ev.note||'')+statusHtml+'</div>'+
           '</div>'+
         '</div>';
-      }).join('');
+      });
+      if(!evts.length)return '';
       return '<div class="diary-day">'+
         '<div class="diary-date">'+d.date+' <span class="mini">'+(d.summary||'')+'</span></div>'+
         evts+
       '</div>';
-    }).join('');
+    }).join('')||'<p class="mini">当前筛选条件下没有事件</p>';
   }catch(e){
     list.innerHTML='<p class="mini" style="color:#ff4d4f">加载失败：'+e.message+'</p>';
   }
 }
 loadDiary();
+
+var diaryFilterBar=document.getElementById('diary-filter-bar');
+if(diaryFilterBar){
+  diaryFilterBar.addEventListener('change',function(){loadDiary()});
+}
+
+var runFilterBar=document.getElementById('run-filter-bar');
+if(runFilterBar){
+  runFilterBar.addEventListener('change',function(){
+    var log=document.getElementById('run-log');
+    if(!log)return;
+    var states=getFilterStates('run-filter-bar');
+    var lines=log.dataset.raw?log.dataset.raw.split('\n'):log.textContent.split('\n');
+    log.dataset.raw=lines.join('\n');
+    log.textContent=lines.filter(function(l){return l.trim()===''||states[runLogLineCategory(l)]!==false}).join('\n');
+  });
+}
 
 var btnRunDaily=document.getElementById('btn-run-daily');if(btnRunDaily)btnRunDaily.onclick=async function(){
   await fetch('/run-daily',{method:'POST'});
@@ -326,4 +404,64 @@ var btnRunDaily=document.getElementById('btn-run-daily');if(btnRunDaily)btnRunDa
 window.loadDiary = loadDiary;
 window.renderDashboard = renderDashboard;
 window.loadConfig = loadConfig;
+window.evtStatusHtml = evtStatusHtml;
+
+// --- 评论总开关 ---
+function updateCsHint(status){
+  var hint=document.getElementById('cs-hint');
+  if(!hint)return;
+  if(status.enabled===false){
+    var blockedList=[];
+    if(status.guards){
+      for(var aid in status.guards){
+        if(status.guards[aid].blocked)blockedList.push(aid);
+      }
+    }
+    hint.innerHTML='<span style="color:#ff4d4f;font-weight:600">🔒 已关闭！所有账号立即停发评论。熔断账号：'+(blockedList.length?blockedList.join(', '):'全部')+'</span>';
+  }else{
+    hint.textContent='当前正常发言。关闭 = 最高优先级，所有账号立即停发评论并触发熔断，直到下一个自然日或手动重新激活';
+  }
+}
+
+var csEl=document.getElementById('cs-enabled');
+if(csEl){
+  csEl.addEventListener('change',async function(){
+    var enable=csEl.checked;
+    var hint=document.getElementById('cs-hint');
+    if(!enable&&!confirm('确定关闭评论？这会触发所有账号熔断（测试风控模式）。\n\n需要重新打开评论并清除熔断吗？')){
+      csEl.checked=true;return;
+    }
+    if(enable){
+      if(!confirm('重新激活评论将清除今日所有熔断标记。确定？')){
+        csEl.checked=false;return;
+      }
+    }
+    hint.innerHTML='⏳ 切换中...';
+    try{
+      var r=await fetch('/api/comments/toggle',{
+        method:'POST',
+        headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({enabled:enable})
+      }).then(function(r){return r.json()});
+      var s=await fetch('/api/comments/status').then(function(r){return r.json()});
+      updateCsHint(s);
+      toast(enable?'✓ 评论已激活，熔断已清除':'🔒 评论已关闭，所有账号已触发熔断');
+    }catch(e){
+      hint.textContent='切换失败: '+e.message;
+    }
+  });
+}
+
+var csReset=document.getElementById('cs-reset');
+if(csReset){
+  csReset.addEventListener('click',async function(){
+    if(!confirm('只重置熔断标记（不改变总开关）。确定？'))return;
+    try{
+      var r=await fetch('/api/comments/reset-guard',{method:'POST'}).then(function(r){return r.json()});
+      var s=await fetch('/api/comments/status').then(function(r){return r.json()});
+      updateCsHint(s);
+      toast('✓ 已重置 '+r.resetCount+' 个账号的熔断');
+    }catch(e){toast('重置失败: '+e.message,'error')}
+  });
+}
 })();

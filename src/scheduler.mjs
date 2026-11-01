@@ -28,7 +28,7 @@ function readAccounts() {
 }
 function writeAccounts(a) { writeJson(ACCOUNTS_FILE, a) }
 
-function applyAccount(account) {
+async function applyAccount(account) {
   if (!fs.existsSync(CREDS_FILE)) return false
   const creds = readJson(CREDS_FILE, {})
   let changed = false
@@ -40,27 +40,52 @@ function applyAccount(account) {
   }
   if (account.sessdata && creds.sessdata !== account.sessdata) { creds.sessdata = account.sessdata; changed = true }
   if (account.bili_jct && creds.bili_jct !== account.bili_jct) { creds.bili_jct = account.bili_jct; creds.biliJct = account.bili_jct; changed = true }
+
+  if (account.sessdata) {
+    try {
+      const cookieHeader = `SESSDATA=${account.sessdata}; bili_jct=${account.bili_jct || account.biliJct || ''}; buvid3=${account.buvid3 || ''}`
+      const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
+      const nav = await (await fetch('https://api.bilibili.com/x/web-interface/nav', {
+        headers: { 'user-agent': UA, referer: 'https://www.bilibili.com/', cookie: cookieHeader },
+      })).json()
+      if (nav?.code === 0 && nav?.data?.mid) {
+        const navMid = String(nav.data.mid)
+        const accountMid = String(account.uid || account.mid || '')
+        if (accountMid && navMid !== accountMid) {
+          console.error(`  ⚠️ 账号 ${account.id} 的 cookie 属于 mid=${navMid}，但账号配置里写的是 mid=${accountMid}！cookie 可能已被主号覆盖`)
+        } else {
+          console.log(`  ✅ 账号 ${account.id} cookie 有效 (${nav.data.uname}, mid ${navMid})`)
+        }
+      } else {
+        console.error(`  ❌ 账号 ${account.id} cookie 失效！nav.code=${nav?.code} msg=${nav?.message || ''}`)
+        console.error(`  ⚠️ applyAccount 仍会写入 credentials.json，但子进程用了会报错。请在 Web UI 更新该账号的 cookie`)
+      }
+    } catch (e) {
+      console.error(`  ⚠️ 账号 ${account.id} cookie 预检网络失败: ${e.message}`)
+    }
+  }
+
   if (changed) { writeJson(CREDS_FILE, creds) }
   return changed
 }
 
-export function switchToAccount(accountId) {
+export async function switchToAccount(accountId) {
   const a = readAccounts()
   const acc = a.accounts.find(x => x.id === accountId)
   if (!acc) { console.error(`[accounts] 找不到账号: ${accountId}`); return false }
-  const changed = applyAccount(acc)
+  const changed = await applyAccount(acc)
   a.activeId = accountId
   writeAccounts(a)
   console.log(`🔑 切换账号 → ${acc.label || acc.id}${changed ? '（已更新 credentials.json）' : '（已在当前活跃）'}`)
   return true
 }
 
-export function restoreDefaultAccount() {
+export async function restoreDefaultAccount() {
   const a = readAccounts()
   if (!a.defaultId) return false
   const acc = a.accounts.find(x => x.id === a.defaultId)
   if (!acc) return false
-  const changed = applyAccount(acc)
+  const changed = await applyAccount(acc)
   a.activeId = a.defaultId
   writeAccounts(a)
   console.log(`🔑 恢复默认账号 → ${acc.label || acc.id}${changed ? '（已更新 credentials.json）' : '（已在当前活跃）'}`)
@@ -201,7 +226,7 @@ export async function runTask(task) {
   try {
     if (hadAccountSwitch) {
       console.log(`🎯 任务 [${task.name}] 指定账号 ${task.accountId}，先切换...`)
-      switchToAccount(task.accountId)
+      await switchToAccount(task.accountId)
     }
 
     for (let i = 0; i < stages.length; i++) {
@@ -218,7 +243,7 @@ export async function runTask(task) {
           await _waitUntilHHMM(stage.trigger)
         }
         if (stage.accountId && stage.accountId !== getActiveAccount()) {
-          switchToAccount(stage.accountId)
+          await switchToAccount(stage.accountId)
         }
       }
 
@@ -230,6 +255,11 @@ export async function runTask(task) {
       results.push({ stage: i, code: result.code })
 
       if (result.code !== 0) {
+        if (result.code === 8) {
+          console.error(`⛔ ${stageLabel} 跳过：账号 Cookie 已失效（未登录），请到 Web UI 重新登录后再执行`)
+          markFail(taskKey, `${stageLabel} 账号未登录（Cookie 失效）`)
+          return { code: result.code, results }
+        }
         console.error(`❌ ${stageLabel} 失败 (exit ${result.code})`)
         markFail(taskKey, `${stageLabel} exit ${result.code}`)
         return { code: result.code, results }
@@ -248,7 +278,7 @@ export async function runTask(task) {
       const target = restoreTo || readAccounts().defaultId
       if (target && getActiveAccount() !== target) {
         console.log(`🔄 任务结束，恢复账号 → ${target}`)
-        restoreDefaultAccount()
+        await restoreDefaultAccount()
       }
     }
   }

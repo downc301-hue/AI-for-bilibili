@@ -15,8 +15,9 @@ import path from 'node:path'
 import https from 'node:https'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
+import { PATHS } from '../../src/config.mjs'
 
-const DATA_DIR = path.join(os.homedir(), '.doubao-bot')
+const DATA_DIR = PATHS.dataDir
 const AT_PROCESSED_FILE = path.join(DATA_DIR, 'at-processed.json')
 
 function getJson(name) {
@@ -24,9 +25,35 @@ function getJson(name) {
   try { return JSON.parse(fs.readFileSync(p, 'utf8')) } catch { return {} }
 }
 
+function getCreds() {
+  const accPath = path.join(DATA_DIR, 'accounts.json')
+  try {
+    if (fs.existsSync(accPath)) {
+      const j = JSON.parse(fs.readFileSync(accPath, 'utf8'))
+      const aid = j.activeId || j.defaultId
+      if (aid) {
+        const list = Array.isArray(j.accounts) ? j.accounts : []
+        const acc = list.find(a => String(a.id) === String(aid))
+        if (acc && acc.sessdata) {
+          return {
+            sessdata: acc.sessdata,
+            bili_jct: acc.bili_jct || acc.biliJct || '',
+            buvid3: acc.buvid3 || '',
+            buvid4: acc.buvid4 || '',
+            buvid_fp: acc.buvid_fp || '',
+            b_lsid: acc.b_lsid || '',
+            biliJct: acc.bili_jct || acc.biliJct || '',
+          }
+        }
+      }
+    }
+  } catch {}
+  return getJson('credentials.json')
+}
+
 // ── B站请求头 ──
 export function biliReqHeaders() {
-  const creds = getJson('credentials.json')
+  const creds = getCreds()
   const sess = creds.sessdata
   const jj = creds.bili_jct || creds.biliJct || ''
   const buvid3 = creds.buvid3 || ''
@@ -170,7 +197,7 @@ export function pickMeme(content, replyText) {
 export async function uploadMeme(fileName) {
   const cache = loadMemeCache()
   if (cache[fileName]?.img_src) return cache[fileName]
-  const creds = getJson('credentials.json')
+  const creds = getCreds()
   const sess = creds.sessdata
   const jct = creds.bili_jct || creds.biliJct || ''
   const buvid3 = creds.buvid3 || ''
@@ -232,7 +259,7 @@ async function wbiSign(params, cookieHeader) {
 }
 
 export async function sendCommentDirect({ aid, bvid, message, root, parent, pictures }) {
-  const creds = getJson('credentials.json')
+  const creds = getCreds()
   const sess = creds.sessdata
   const jct = creds.bili_jct || creds.biliJct || ''
   const buvid3 = creds.buvid3 || ''
@@ -265,22 +292,23 @@ export async function sendCommentDirect({ aid, bvid, message, root, parent, pict
   const j = await r.json()
   if (j?.code === 0 && j?.data?.rpid) {
     const rpid = String(j.data.rpid_str ?? j.data.rpid)
-    try {
-      const chk = await fetch(`https://api.bilibili.com/x/v2/reply/main?type=1&oid=${aid}&mode=0&next=0&plat=1`, {
-        headers: { 'user-agent': 'Mozilla/5.0', cookie: cookieHeader },
-      })
-      const chkJ = await chk.json()
-      const pubList = chkJ?.data?.replies ?? []
-      const hit = pubList.find(x => String(x.rpid) === rpid)
-      j._verifiedState = hit ? Number(hit.state) : -1
-      if (!hit) {
-        const total = chkJ?.data?.page?.count ?? 0
-        j._verifiedState = -2
-        j._fakeSuccess = true
-      } else if (hit.state !== 0) {
-        j._fakeSuccess = true
-      }
-    } catch {}
+    // B站评论写入有 1-3s 延迟，且带发布者 Cookie 查询会看到"仅自己可见"的评论，
+    // 无法识别影子拦截——必须匿名、按时间排序、重试 3 次，才是真正的公开可见性验证。
+    let hitState = -2
+    for (let i = 0; i < 3; i++) {
+      try {
+        const chk = await fetch(`https://api.bilibili.com/x/v2/reply/main?type=1&oid=${aid}&mode=3&next=0&plat=1`, {
+          headers: { 'user-agent': 'Mozilla/5.0' },
+        })
+        const chkJ = await chk.json()
+        const pubList = chkJ?.data?.replies ?? []
+        const hit = pubList.find(x => String(x.rpid) === rpid)
+        if (hit) { hitState = Number(hit.state); break }
+      } catch {}
+      if (i < 2) await new Promise(s => setTimeout(s, 3000))
+    }
+    j._verifiedState = hitState
+    if (hitState !== 0) j._fakeSuccess = true
   }
   return j
 }
@@ -289,7 +317,7 @@ export async function sendCommentDirect({ aid, bvid, message, root, parent, pict
 export async function likeComment(aid, rpid) {
   const H = biliReqHeaders()
   if (!H) return { ok: false, error: '凭据缺失' }
-  const creds = getJson('credentials.json')
+  const creds = getCreds()
   const csrf = creds.bili_jct || creds.biliJct || ''
   if (!csrf) return { ok: false, error: '缺少 csrf' }
   try {
@@ -404,7 +432,7 @@ export async function handleOwnerAt(atItem, opts = {}) {
   const H = biliReqHeaders()
   if (!H) return { ok: false, error: '凭据缺失' }
   const cfg = getJson('config.json')
-  const creds = getJson('credentials.json')
+  const creds = getCreds()
   const myMid = String(cfg.bili?.selfMid || '')
   const nickname = atItem.nickname || cfg.bili?.ownerName || '主人'
   const aid = atItem.aid

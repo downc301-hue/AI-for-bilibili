@@ -113,6 +113,8 @@ Web UI 显示彩色徽章：
 - 小号自己每日拿 **+10 等级经验**（投币 0/5 → 1/5）
 - Lv3 可发 2000 字长评、高级表情、抗风控能力翻倍
 - 独立于 idle 状态，**主循环开头必执行**，天天有新视频也不会跳过
+- **v0.9.6 起**：三层 fallback 链确保拿到主人视频：`关注流 type=video 翻10页` → `Space HTML 解析` → `Space arc 多账号重试`
+- **v0.9.6 起**：可选 `config.json` 设置 `bili.coinBvid` 为固定 BV 号（最高优先级），彻底绕过 B 站 Space API 反爬拦截
 
 ### 5. ✍️ 自动日记 + 每日总结
 
@@ -402,7 +404,7 @@ AI-for-bilibili/
 ├── font/                         # 图标字体
 ├── ecosystem.config.cjs          # PM2 配置（cwd 用 __dirname 自动适配）
 ├── .gitignore                    # 已排除凭据/运行时数据/node_modules
-├── package.json                  # 版本号（v0.9.4）
+├── package.json                  # 版本号（v0.9.7）
 ├── LICENSE                       # MIT
 └── README.md
 ```
@@ -498,6 +500,30 @@ src/follow-await.mjs
 | 删品牌 | 删 `logo/` PNG + 删 `app.brand.js` 里的那行 | 刷新浏览器 |
 
 ---
+
+## 📚 v0.9.7 更新日志
+
+| 改动 | 文件 | 说明 |
+|------|------|------|
+| 🕵️ 影子拦截实锤 | at-reply.mjs / comment.mjs | 13条样本三视角对照：接口 code=0、作者视角 state=0 全是假象，匿名/第三方视角 100% 不可见 |
+| 🔒 验证链路匿名化 | at-reply.mjs / comment.mjs | 发后验证不带 Cookie 查 `/x/v2/reply/main?mode=3`，3秒×3次重试，唯一可信判据 |
+| 🛡️ 熔断分级 | follow-await.mjs | 假成功 exit7 立即熔断、未登录 exit8 不计数、单条被拦不再全天停摆 |
+| 🔬 探针模式（新增） | follow-await.mjs | comment-probe-mode.json 开关：第三方视频每天 1 条探针探风控，主人视频补评暂停，三连/弹幕/回@照常 |
+| 🚪 抢楼登录预检 | run-task-direct.mjs | 发送前查 nav，Cookie 失效 exit8 直接跳过；spawnSync 子进程规避 libuv 崩溃 |
+| 🖼️ noMeme 开关 | run-task-direct.mjs / web.mjs / 前端 | 任务级纯文字发送，避免"模板+带图"风控组合，Web UI 任务编辑器可勾选 |
+| 📝 番剧任务模板 | tasks.json | 凡人/罗小黑/牧神记补直达模板，0 token 直发不进待审队列 |
+| 🧹 待审队列清空 | pending-replies.json | 4 条过期草稿清空并备份 |
+
+## 📚 v0.9.6 更新日志
+
+| 改动 | 文件 | 说明 |
+|------|------|------|
+| 🐛 Space HTML 解析修复 | follow-await.mjs | `__INITIAL_STATE__` 是 JSON 对象不是字符串，正则写错导致永远匹配不到 |
+| 🐛 arc API 反爬不重试 | follow-await.mjs | catch 块直接 break 导致一次反爬就退出，改为 3 次重试 |
+| 🔒 arc API 请求头增强 | follow-await.mjs | 加 sec-ch-ua / sec-fetch-* / origin，像真实浏览器 |
+| 📌 coinBvid 兜底配置 | follow-await.mjs | config.json 设 `bili.coinBvid` 可固定投币目标，绕过所有反爬 |
+| 🧹 清理 27 个临时脚本 | _diag-* / _space-* 等 | 一次性诊断脚本全部删除 |
+| 🧹 清理 git author 脚本 | fix-authors*.ps1 / .mailmap | 重写历史后不再需要 |
 
 ## 📚 v0.9.4 更新日志
 

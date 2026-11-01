@@ -15,6 +15,7 @@ import crypto from 'node:crypto'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { config } from '../lib/config.mjs'
+import { PATHS } from '../../src/config.mjs'
 
 // ── 限额闸（B 档「限额自主」的代码强制部分，2026-10-14 主人选 B 档）────────────────
 // 语义：闸门**只管自主发言**（带 --auto，即"她自己决定说的"）；主人当场授权的发言不拦 ✓
@@ -149,35 +150,83 @@ if (ONCE) {
   }
 }
 
-let credPath = ''
-for (const dir of ['.doubao-bot', '.bili-ai']) {
-  const p = path.join((process.env.USERPROFILE || process.env.HOME || '/'), dir, 'credentials.json')
-  if (fs.existsSync(p)) { credPath = p; break }
+const _acctIdArg = process.argv.includes('--account-id') ? process.argv[process.argv.indexOf('--account-id') + 1] || ''
+  : process.argv.includes('--accountId') ? process.argv[process.argv.indexOf('--accountId') + 1] || ''
+  : ''
+
+const credPath = path.join(PATHS.dataDir, 'credentials.json')
+let cred = null
+const accPath = path.join(PATHS.dataDir, 'accounts.json')
+try {
+  if (fs.existsSync(accPath)) {
+    const j = JSON.parse(fs.readFileSync(accPath, 'utf8'))
+    const aid = _acctIdArg || j.activeId || j.defaultId
+    if (aid) {
+      const list = Array.isArray(j.accounts) ? j.accounts : []
+      const acc = list.find(a => String(a.id) === String(aid))
+      if (acc && acc.sessdata) {
+        cred = {
+          sessdata: acc.sessdata,
+          bili_jct: acc.bili_jct || acc.biliJct || '',
+          buvid3: acc.buvid3 || '',
+          buvid4: acc.buvid4 || '',
+          buvid_fp: acc.buvid_fp || '',
+          b_lsid: acc.b_lsid || '',
+          biliJct: acc.bili_jct || acc.biliJct || '',
+        }
+      }
+    }
+  }
+} catch {}
+if (!cred) {
+  if (!fs.existsSync(credPath)) {
+    console.error(`credentials file missing at ${credPath}`)
+    console.error('create it with {"sessdata":"...","bili_jct":"...","buvid3":"..."}')
+    process.exit(1)
+  }
+  cred = JSON.parse(fs.readFileSync(credPath, 'utf8'))
+  const missing = ['sessdata', 'bili_jct', 'buvid3'].filter((k) => !cred[k] || String(cred[k]).trim() === '')
+  if (missing.length) {
+    console.error(`credentials file is missing values for: ${missing.join(', ')}`)
+    process.exit(3)
+  }
 }
-if (!credPath) {
-  console.error(`credentials file missing in both .doubao-bot and .bili-ai`)
-  console.error('create it with {"sessdata":"...","bili_jct":"...","buvid3":"..."}')
-  process.exit(1)
-}
-const cred = JSON.parse(fs.readFileSync(credPath, 'utf8'))
-const missing = ['sessdata', 'bili_jct', 'buvid3'].filter((k) => !cred[k] || String(cred[k]).trim() === '')
-if (missing.length) {
-  console.error(`credentials file is missing values for: ${missing.join(', ')}`)
-  process.exit(3)
-}
-const cookieHeader = `SESSDATA=${cred.sessdata}; bili_jct=${cred.bili_jct}; buvid3=${cred.buvid3}`
+const cookieHeaderParts = [
+  `SESSDATA=${cred.sessdata}`,
+  `bili_jct=${cred.bili_jct}`,
+  `buvid3=${cred.buvid3 || ''}`,
+  cred.buvid4 ? `buvid4=${cred.buvid4}` : '',
+  cred.buvid_fp ? `buvid_fp=${cred.buvid_fp}` : '',
+  cred.b_lsid ? `b_lsid=${cred.b_lsid}` : '',
+].filter(Boolean)
+const cookieHeader = cookieHeaderParts.join('; ')
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
 const referer = refererArg !== '' ? refererArg : `https://www.bilibili.com/video/${bvid}/`
+
+const BROWSER_HEADERS = {
+  'user-agent': UA,
+  referer,
+  origin: 'https://www.bilibili.com',
+  'content-type': 'application/x-www-form-urlencoded',
+  cookie: cookieHeader,
+  accept: 'application/json, text/plain, */*',
+  'accept-language': 'zh-CN,zh;q=0.9,en;q=0.8',
+  'sec-ch-ua': '"Not_A Brand";v="8", "Chromium";v="131", "Google Chrome";v="131"',
+  'sec-ch-ua-mobile': '?0',
+  'sec-ch-ua-platform': '"Windows"',
+  'sec-fetch-dest': 'empty',
+  'sec-fetch-mode': 'cors',
+  'sec-fetch-site': 'same-site',
+}
 
 // ---- WBI signing (harmless if the endpoint does not ask for it) -------------
 const MIXIN_TAB = [46,47,18,2,53,8,23,32,15,50,10,31,58,3,45,35,27,43,5,49,33,9,42,19,29,28,14,39,12,38,41,13,37,48,7,16,24,55,40,61,26,17,0,1,60,51,30,4,22,25,54,21,56,59,6,63,57,62,11,36,20,34,44,52]
 const keyOf = (u) => u.slice(u.lastIndexOf('/') + 1, u.lastIndexOf('.'))
+let cachedWbiImg = null
 async function wbiSign(params) {
-  const nav = await (await fetch('https://api.bilibili.com/x/web-interface/nav', {
-    headers: { 'user-agent': UA, referer: 'https://www.bilibili.com/', cookie: cookieHeader },
-  })).json()
-  const img = nav?.data?.wbi_img?.img_url
-  const sub = nav?.data?.wbi_img?.sub_url
+  if (!cachedWbiImg) return null
+  const img = cachedWbiImg.img_url
+  const sub = cachedWbiImg.sub_url
   if (!img || !sub) return null
   const raw = keyOf(img) + keyOf(sub)
   const mixin = MIXIN_TAB.map((i) => raw[i]).join('').slice(0, 32)
@@ -191,10 +240,11 @@ async function wbiSign(params) {
   return { w_rid, wts, mixin }
 }
 
-// ---- who is behind this cookie? --------------------------------------------
+// ---- who is behind this cookie? (同时缓存 wbi_img 给 wbiSign 用，省 1 次 GET) ---
 const nav = await (await fetch('https://api.bilibili.com/x/web-interface/nav', {
   headers: { 'user-agent': UA, referer: 'https://www.bilibili.com/', cookie: cookieHeader },
 })).json()
+cachedWbiImg = nav?.data?.wbi_img || null
 console.log('=== 登录态校验（只读） ===')
 if (nav.code !== 0) {
   console.log(`  nav code=${nav.code} message=${nav.message}`)
@@ -248,13 +298,7 @@ if (dry) {
 console.log('\n[go] 发送中…')
 const res = await fetch(url, {
   method: 'POST',
-  headers: {
-    'user-agent': UA,
-    referer,
-    origin: 'https://www.bilibili.com',
-    'content-type': 'application/x-www-form-urlencoded',
-    cookie: cookieHeader,
-  },
+  headers: BROWSER_HEADERS,
   body,
 })
 const out = await res.json().catch(async () => ({ raw: await res.text() }))
@@ -264,63 +308,56 @@ if (out.code === 0) {
   const rpid = out.data?.rpid_str ?? out.data?.rpid
   console.log(`  ✅ 已发布，评论 rpid=${rpid}`)
 
-  const cookieHeaderPost = `SESSDATA=${cred.sessdata}; bili_jct=${cred.bili_jct}; buvid3=${cred.buvid3}`
   let verifiedState = -1
-  try {
-    const wbiParams = await wbiSign({ type: '1', oid: String(oid), mode: '0', next: '0', plat: '1' })
-    const mainUrl = wbiParams
-      ? `https://api.bilibili.com/x/v2/reply/wbi/main?type=1&oid=${oid}&mode=0&next=0&plat=1&w_rid=${wbiParams.w_rid}&wts=${wbiParams.wts}`
-      : `https://api.bilibili.com/x/v2/reply/wbi/main?type=1&oid=${oid}&mode=0&next=0&plat=1`
-    const chkR = await fetch(mainUrl, {
-      headers: { 'user-agent': UA, referer: `https://www.bilibili.com/video/${bvid || ''}/`, cookie: cookieHeaderPost },
+  // 必须匿名查询：带发布者 Cookie 会看到"仅自己可见"的评论，无法识别影子拦截。
+  // mode=3 按时间排序，新发的公开评论必然在第一页。
+  async function checkPublicOnce() {
+    const chkR = await fetch(`https://api.bilibili.com/x/v2/reply/main?type=1&oid=${oid}&mode=3&next=0&plat=1`, {
+      headers: { 'user-agent': UA, referer: `https://www.bilibili.com/video/${bvid || ''}/` },
     })
     const chkJ = await chkR.json()
-    const pubList = chkJ?.data?.replies ?? []
-    const hit = pubList.find(r => String(r.rpid) === String(rpid))
-    if (hit) {
-      verifiedState = Number(hit.state)
-      console.log(`  [state-check] 公开评论列表找到 rpid=${rpid} state=${verifiedState}`)
-      if (verifiedState === 0) {
-        console.log(`  ★ 验证通过：评论真·公开 ✓（state=0）`)
-      } else {
-        console.log(`  ⚠️ 风控预警：评论 state=${verifiedState}（非公开）→ 假成功！`)
-        console.log(`  → 这条评论在视频公开列表里可能被隐藏，只有自己登录态能看到`)
-        process.exit(7)
+    return { list: chkJ?.data?.replies ?? [], total: chkJ?.data?.page?.count ?? 0 }
+  }
+  try {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (attempt > 0) {
+        console.log(`  → 评论写入延迟，等 3s 重试...`)
+        await new Promise(s => setTimeout(s, 3000))
       }
-    } else {
-      const total = chkJ?.data?.page?.count ?? 0
+      const { list: pubList, total } = await checkPublicOnce()
+      const hit = pubList.find(r => String(r.rpid) === String(rpid))
+      if (hit) {
+        verifiedState = Number(hit.state)
+        console.log(`  [state-check] 找到 rpid=${rpid} state=${verifiedState} (第${attempt + 1}次)`)
+        if (verifiedState === 0) {
+          console.log(`  ★ 验证通过：评论真·公开 ✓`)
+        } else {
+          console.log(`  ⚠️ 风控预警：state=${verifiedState}（非公开）→ 假成功！`)
+          process.exit(7)
+        }
+        break
+      }
       const fetched = pubList.length
-      console.log(`  [state-check] 公开评论列表未找到 rpid=${rpid} (共${total}条，拉了前${fetched}条)`)
-      if (fetched > 0 && fetched < total) {
-        console.log(`  → 翻到第2页检查...`)
-        const p2Wbi = await wbiSign({ type: '1', oid: String(oid), mode: '0', next: '1', plat: '1' })
-        const p2Url = p2Wbi
-          ? `https://api.bilibili.com/x/v2/reply/wbi/main?type=1&oid=${oid}&mode=0&next=1&plat=1&w_rid=${p2Wbi.w_rid}&wts=${p2Wbi.wts}`
-          : `https://api.bilibili.com/x/v2/reply/wbi/main?type=1&oid=${oid}&mode=0&next=1&plat=1`
+      console.log(`  [state-check] 未找到 rpid=${rpid} (共${total}条，拉了${fetched}条，第${attempt + 1}次)`)
+      if (fetched > 0 && fetched < total && attempt === 0) {
+        const p2Url = `https://api.bilibili.com/x/v2/reply/main?type=1&oid=${oid}&mode=3&next=1&plat=1`
         const p2R = await fetch(p2Url, {
-          headers: { 'user-agent': UA, referer: `https://www.bilibili.com/video/${bvid || ''}/`, cookie: cookieHeaderPost },
+          headers: { 'user-agent': UA, referer: `https://www.bilibili.com/video/${bvid || ''}/` },
         })
         const p2J = await p2R.json()
-        const p2List = p2J?.data?.replies ?? []
-        const p2Hit = p2List.find(r => String(r.rpid) === String(rpid))
+        const p2Hit = (p2J?.data?.replies ?? []).find(r => String(r.rpid) === String(rpid))
         if (p2Hit) {
           verifiedState = Number(p2Hit.state)
           console.log(`  → 第2页找到！state=${verifiedState}`)
           if (verifiedState !== 0) {
-            console.log(`  ⚠️ 风控预警：state=${verifiedState} → 假成功！`)
+            console.log(`  ⚠️ 风控预警 → 假成功！`)
             process.exit(7)
-          } else {
-            console.log(`  ★ 第2页验证通过 ✓`)
           }
-        } else {
-          console.log(`  → 第2页也没找到，state=${verifiedState} → 风控假成功！`)
-          process.exit(7)
+          break
         }
-      } else if (fetched === 0) {
-        console.log(`  → 视频可能暂无评论，刚发的延迟写入？暂不判假`)
-      } else {
-        console.log(`  → 已拉全部 ${fetched} 条公开评论都没找到 rpid=${rpid}`)
-        console.log(`  → 判定为风控假成功 state=${verifiedState}，exit(7)`)
+      }
+      if (attempt === 1) {
+        console.log(`  → 两次都没找到，判定风控假成功 state=${verifiedState}，exit(7)`)
         process.exit(7)
       }
     }
@@ -374,6 +411,7 @@ if (out.code === 0) {
     12015: '需要评论验证码（说明被风控盯上了，停手）',
     12016: '内容含敏感信息',
     12035: '被 UP 主列入评论黑名单',
+    12045: '该视频评论区风控/审核拦截（账号本身未封，换视频或冷却后再试）',
     12051: '重复评论被判刷屏',
     12002: '评论区已关闭',
   }

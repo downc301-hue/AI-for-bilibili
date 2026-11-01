@@ -198,6 +198,15 @@
             <button class="btn" id="btn-run">现在就唤醒</button>
             <span id="run-status" class="tag offline">待运行</span>
           </div>
+          <div class="filter-bar" id="run-filter-bar">
+            <span class="filter-label">日志筛选：</span>
+            <label class="filter-chip"><input type="checkbox" value="comment" checked><span>评论</span></label>
+            <label class="filter-chip"><input type="checkbox" value="archive" checked><span>三连</span></label>
+            <label class="filter-chip"><input type="checkbox" value="danmu" checked><span>弹幕</span></label>
+            <label class="filter-chip"><input type="checkbox" value="tool" checked><span>工具</span></label>
+            <label class="filter-chip"><input type="checkbox" value="thought" checked><span>想法</span></label>
+            <label class="filter-chip"><input type="checkbox" value="other" checked><span>其他</span></label>
+          </div>
           <div id="run-log">点击上方按钮开始运行...</div>
         </div>
       </div>
@@ -244,6 +253,15 @@
         </div>
         <div class="card">
           <h2>分身日记（跨天记忆）</h2>
+          <div class="filter-bar" id="diary-filter-bar">
+            <span class="filter-label">筛选：</span>
+            <label class="filter-chip"><input type="checkbox" value="comment" checked><span>评论</span></label>
+            <label class="filter-chip"><input type="checkbox" value="archive" checked><span>三连</span></label>
+            <label class="filter-chip"><input type="checkbox" value="danmu" checked><span>弹幕</span></label>
+            <label class="filter-chip"><input type="checkbox" value="tool" checked><span>工具</span></label>
+            <label class="filter-chip"><input type="checkbox" value="thought" checked><span>想法</span></label>
+            <label class="filter-chip"><input type="checkbox" value="other" checked><span>其他</span></label>
+          </div>
           <div id="diary-list">加载中...</div>
         </div>
       </div>
@@ -320,6 +338,12 @@
           <div class="row" style="align-items:flex-start">
             <label>预设文案</label>
             <textarea id="tk-template" rows="3" style="flex:1" placeholder="留空让 AI 自由发挥；加 {random} 自动后缀防重复"></textarea>
+          </div>
+          <div class="row">
+            <label>表情包</label>
+            <label class="mini" style="display:flex;align-items:center;gap:6px;font-size:13px;cursor:pointer">
+              <input id="tk-no-meme" type="checkbox"> 关闭表情包（纯文字发，避免"模板+带图"风控组合）
+            </label>
           </div>
           <div class="row">
             <label>备注</label>
@@ -436,6 +460,12 @@
             <label class="switch"><input type="checkbox" id="fw-nc"><span></span></label>
             <span class="mini">三连+弹幕照常，只关掉评论。新号先养一周再开评论</span>
           </div>
+          <div class="row" style="background:var(--c-bg2);border:1px solid var(--c-border);border-radius:8px;padding:10px 14px;margin-bottom:14px">
+            <label style="color:#ff4d4f;font-weight:600">🔒 评论总开关</label>
+            <label class="switch"><input type="checkbox" id="cs-enabled" checked><span></span></label>
+            <span class="mini" id="cs-hint">当前正常发言。关闭 = 最高优先级，所有账号立即停发评论并触发熔断，直到下一个自然日或手动重新激活</span>
+            <button class="btn ghost" id="cs-reset" style="margin-left:auto;padding:4px 12px;font-size:12px">只重置熔断</button>
+          </div>
           <div class="row">
             <label>白名单 MID</label>
             <input id="fw-wl" value="" placeholder="如 123456, 789012">
@@ -531,6 +561,22 @@
           <div class="row">
             <label>刷新 Feed</label>
             <button class="btn ghost" onclick="runTool('feed')">获取推荐</button>
+          </div>
+          <hr style="border:none;border-top:1px dashed var(--c-border);margin:14px 0">
+          <h3 style="margin:0 0 8px;font-size:14px;color:#ff4d4f">🔒 评论风控测试</h3>
+          <p class="mini" style="margin:0 0 10px">发一条真实评论，立即查公开列表 state，验证 B站是否吞评。先模拟看账号对不对，再真发。</p>
+          <div class="row">
+            <label>BV 号</label>
+            <input id="ct-bvid" placeholder="如 BV13Axv6EEJU">
+          </div>
+          <div class="row">
+            <label>评论文案</label>
+            <textarea id="ct-msg" rows="2" placeholder="前排占个座~ @相逢翔风 (●'◡'●)"></textarea>
+          </div>
+          <div class="row">
+            <button class="btn ghost" onclick="runCommentTest('dry')">① 模拟跑 · 查账号</button>
+            <button class="btn" style="background:#ff4d4f;color:#fff;border-color:#ff4d4f" onclick="runCommentTest('go')">② 真发 · 测风控</button>
+            <span class="mini" style="margin-left:auto;color:#ff4d4f">真发 = 向 B站服务器提交评论请求</span>
           </div>
           <div id="tool-result">工具输出会显示在这里...</div>
         </div>
@@ -868,7 +914,7 @@
         <div style="flex:1">
           <div style="font-size:11px;color:var(--c-text-dim);margin-bottom:4px">实时预览</div>
           <div id="ob-name-preview" style="font-size:18px;font-weight:700;color:var(--c-text-title)">豆包 B站分身</div>
-          <div style="font-size:11px;color:var(--c-text-dim);margin-top:2px">v0.9.4 · 控制台</div>
+          <div style="font-size:11px;color:var(--c-text-dim);margin-top:2px">v0.9.6 · 控制台</div>
         </div>
       </div>
 

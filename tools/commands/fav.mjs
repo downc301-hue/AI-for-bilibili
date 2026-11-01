@@ -14,7 +14,8 @@ if (!aid) { console.error('usage: --aid <av> [--fav-id <id>] [--dry | --go]'); p
 if (dry && go) { console.error('pick either --dry or --go'); process.exit(2) }
 if (!dry && !go) { console.error('refusing to run without --dry or --go'); process.exit(2) }
 
-const cred = loadCreds()
+const accountId = args.get('accountId') || args.get('account-id')
+const cred = loadCreds({ accountId })
 const cookieHeader = `SESSDATA=${cred.sessdata}; bili_jct=${cred.bili_jct}; buvid3=${cred.buvid3}`
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
 

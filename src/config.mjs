@@ -151,6 +151,9 @@ const DEFAULT_CONFIG = {
     dislike: ['带货', '擦边', '标题党', '纯搬运'],
   },
   quota: { shareDaily: 3 },
+  comments: {
+    enabled: true,
+  },
 }
 
 export function getCredentials() {

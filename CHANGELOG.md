@@ -1,5 +1,81 @@
 # CHANGELOG
 
+## v0.9.7 — 2026-11-01
+
+### 评论影子拦截实锤 + 验证链路匿名化（重点）
+
+13 条样本三视角对照实锤：小号第三方视频评论 **100% 被影子拦截**——接口 `code=0`、作者视角 `state=0`、自己可见，但匿名/第三方视角下评论根本不存在。B站对发布者做了完整伪装，带发布者 Cookie 的 `state=0` 不可信。
+
+**核心修复**
+- 评论可见性验证全部改为**匿名（不带任何 Cookie）** 查询 `/x/v2/reply/main?mode=3`，按时间排序、3 秒间隔、重试 3 次，查不到 rpid 才是被吞（tools/lib/at-reply.mjs、tools/commands/comment.mjs）
+- 匿名 `/x/v2/reply?ps=30` 会报 `-400`，统一改用 `/x/v2/reply/main?mode=3&next=0&plat=1`
+- 12045 错误码日志明确标注"该视频评论区风控，账号未封"
+
+**熔断分级（follow-await.mjs）**
+- exit 7（假成功/仅自己可见）→ 当日立即熔断
+- exit 8（Cookie 失效/未登录）→ 跳过不计熔断
+- 单条被拦（exit 6）不再全天停摆，累计 3 次失败才熔断
+
+**探针模式（新增）**
+- 开关文件 `~/.doubao-bot/comment-probe-mode.json`，每次评论前现读、改完即时生效无需重启
+- 开启时：第三方视频主动评论每天只发 1 条当探针（匿名验证探风控是否松开），主人视频补评暂停
+- 三连 / 弹幕 / 每日投币 / 回主人 @ 照常；探针计数存 `~/.doubao-bot/comment-probe.json`
+- 探针真成功日志提示风控可能已松开，改 `enabled:false` 恢复
+
+**抢楼直达任务（run-task-direct.mjs）**
+- 登录态预检：发送前查 nav，Cookie 失效直接 exit 8 跳过，不白跑不污染熔断
+- 预检请求放 spawnSync 子进程执行，规避 Node 20+ 主进程 fetch 后 `process.exit()` 触发 libuv 断言崩溃（exit 3221226505）的坑
+- 新增任务级 `noMeme` 开关（Web UI 任务编辑器有勾选框）：纯文字发送，避免"固定模板+带图"风控组合
+- 三个番剧任务（凡人修仙传/罗小黑战记/牧神记）补直达模板 + noMeme，0 token 直发，不进待审队列
+
+**运维**
+- 待审队列 4 条过期草稿清空（备份 `pending-replies.json.cleared-20261101`）
+- `.trae/HANDOFF.md` 新增第 0 节"当前运营模式：探针模式"，交接必读
+
+---
+
+## v0.9.6 — 2026-10-31
+
+### 每日投币可靠性修复（重点）
+
+修复 B 站 Space API 反爬拦截导致每日投币失败的问题，新增多层 fallback 容错链：
+
+**Bug 修复**
+- **Space HTML 解析正则写错**：`/window\.__INITIAL_STATE__\s*=\s*"/` 匹配引号开头，但 B 站 SPA 页面实际是 JSON 对象。改为 `{` 大括号匹配 + 深度计数法正确提取完整对象（src/follow-await.mjs:719）
+- **arc API 反爬不重试**：遇到 HTTP 412 反爬抛异常后 catch 里直接 `break`，内层循环一次就结束。改为 3 次重试，前两次间隔 10s（src/follow-await.mjs:794）
+- **arc API 请求头太简陋**：只有 UA + referer + cookie，像裸奔一样。加完整 `sec-ch-ua`、`sec-fetch-*`、`origin`、`accept-language` 等真实浏览器头，referer 也改为视频列表页（src/follow-await.mjs:778）
+
+**新增配置**
+- `config.json` 里设 `bili.coinBvid = "BVxxxxxx"` 可固定投币目标，最高优先级，彻底绕过所有反爬/动态抓取问题
+- 三层 fallback 链：关注流 type=video 翻 10 页 → Space HTML 解析 → Space arc 多账号限流重试
+
+### 代码清理
+- 删除 27 个临时/诊断脚本（`_diag-*`、`_space-*`、`_dbg*` 等）
+- 删除 git author 重写一次性脚本（`fix-authors-round2/3.ps1`、`fix-git-authors.ps1`、`.mailmap`）
+- DAY11/DAY12 内部简报移至 `article/` 目录归档
+
+---
+
+## v0.9.5 — 2026-10-31
+
+### 分身日记筛选栏（新增）
+- 日记面板顶部筛选栏：评论 / 三连 / 弹幕 / 工具 / 想法 / 其他，6 个 checkbox 可自由组合
+- 一键唤醒运行日志面板同样加入筛选栏，实时日志流即时过滤
+- 筛选状态联动，改动 checkbox 自动触发重渲染，无需刷新页面
+- 事件分类映射：comment→评论 / tool_call+archive→三连 / tool_call+danmu→弹幕 / tool_call 其他→工具 / thought/feeling→想法 / 剩余→其他
+
+### 评论状态标签（补全）
+- 日记事件中 `kind=comment` 的条目，标签栏右侧自动渲染状态徽章
+- 状态优先级：限额 → 假成功 → 风控中/公开/已过审（verifiedState）→ 成功 → 失败 → 被控 → 未知
+- 修复后端 `groupWhaleLog` 未透传 `verifiedState` 字段的问题，之前概览面板有状态、日记面板没有
+- 修复 `evtStatusHtml` 前端判断逻辑，与概览面板逻辑对齐
+
+### Bug 修复
+- 修复筛选栏选中态外层嵌套小胶囊的"套娃"样式，改为单层 chip 直接染主题色
+- 修复筛选栏未选中态文字颜色过暗（`--c-text-mid`）看不清，改用 `--c-text-title` 主色并加深边框
+
+---
+
 ## v0.9.4 — 2026-10-29
 
 ### 品牌设置面板（新增）

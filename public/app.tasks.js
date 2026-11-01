@@ -2,7 +2,7 @@
 function toast(msg,type){
   var t=document.createElement('div');
   t.textContent=msg;
-  t.style.cssText='position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);padding:14px 28px;border-radius:10px;color:#fff;z-index:9999;font-weight:500;box-shadow:0 6px 20px rgba(0,0,0,.25);transition:opacity .3s;opacity:0;pointer-events:none';
+  t.style.cssText='position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);padding:14px 28px;border-radius:10px;color:#fff;z-index:9999;font-weight:500;box-shadow:0 6px 20px rgba(0,0,0,.25);transition:opacity .3s;opacity:0;pointer-events:none;border:none;outline:none';
   t.style.background=type==='error'?'#ff4d4f':type==='ok'?'#52c41a':'#0ea5e9';
   document.body.appendChild(t);
   requestAnimationFrame(function(){t.style.opacity=1});
@@ -24,6 +24,7 @@ async function saveTask(){
     time:timeEl.value,
     leadMin:parseInt(leadEl.value)||15,
     template:document.getElementById('tk-template').value.trim(),
+    noMeme:(document.getElementById('tk-no-meme')||{}).checked===true,
     ownerRef:document.getElementById('tk-owner-ref').value.trim(),
     description:document.getElementById('tk-desc').value.trim(),
     enabled:true,
@@ -50,6 +51,7 @@ async function saveTask(){
     editingTaskId=null;
     var hint=document.getElementById('tk-editor-hint');if(hint)hint.remove();
     ['tk-name','tk-target-url','tk-template','tk-owner-ref','tk-desc'].forEach(function(id){var e=document.getElementById(id);if(e)e.value=''});
+    var __nm=document.getElementById('tk-no-meme');if(__nm)__nm.checked=false;
     if(dayEl)dayEl.value='6';
     if(timeEl)timeEl.value='11:00';
     if(leadEl)leadEl.value='20';
@@ -107,6 +109,7 @@ async function editTask(btn){
   document.getElementById('tk-time').value=t.time||'';
   document.getElementById('tk-lead').value=t.leadMin||15;
   document.getElementById('tk-template').value=t.template||'';
+  var __nm=document.getElementById('tk-no-meme');if(__nm)__nm.checked=t.noMeme===true;
   document.getElementById('tk-owner-ref').value=t.ownerRef||'';
   document.getElementById('tk-desc').value=t.description||'';
   if(typeof loadAccounts==='function')loadAccounts();
@@ -146,6 +149,7 @@ function cancelEdit(){
   editingTaskId=null;
   var hint=document.getElementById('tk-editor-hint');if(hint)hint.remove();
   ['tk-name','tk-target-url','tk-template','tk-owner-ref','tk-desc'].forEach(function(id){var e=document.getElementById(id);if(e)e.value=''});
+  var nm=document.getElementById('tk-no-meme');if(nm)nm.checked=false;
   var d=document.getElementById('tk-day');if(d)d.value='6';
   var ti=document.getElementById('tk-time');if(ti)ti.value='11:00';
   var l=document.getElementById('tk-lead');if(l)l.value='20';
@@ -199,6 +203,38 @@ async function runTool(kind){
     if(!r.ok){if(resultEl)resultEl.textContent='❌ HTTP '+r.status+'\n\n'+text;toast('请求失败: '+r.status,'error');return}
     if(resultEl)resultEl.textContent=text||'(空输出)';
     toast('完成 ✓','ok');
+  }catch(e){
+    if(resultEl)resultEl.textContent='❌ 网络错误: '+e.message;
+    toast('网络错误','error');
+  }
+}
+
+async function runCommentTest(mode){
+  var bvEl=document.getElementById('ct-bvid'),msgEl=document.getElementById('ct-msg'),resultEl=document.getElementById('tool-result');
+  if(!bvEl){toast('表单未找到','error');return}
+  var bv=bvEl.value.trim(),msg=msgEl.value.trim();
+  if(!bv){toast('请填 BV 号','error');bvEl.focus();return}
+  if(!/^BV[A-Za-z0-9]+$/i.test(bv)){toast('BV 号格式不对','error');bvEl.focus();return}
+  if(!msg){toast('请填评论文案','error');msgEl.focus();return}
+  if(mode==='go'&&!confirm('真的发这条评论吗？B站会收到请求。'))return;
+  toast(mode==='go'?'正在发...':'模拟跑中...','info');
+  if(resultEl){resultEl.textContent='⏳ 评论测试 ('+mode+')\n请求中，请稍候...\n';resultEl.scrollTop=0}
+  try{
+    var r=await fetch('/tools/comment',{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({bvid:bv,message:msg,mode:mode})
+    });
+    var text=await r.text();
+    if(!r.ok){if(resultEl)resultEl.textContent='❌ HTTP '+r.status+'\n\n'+text;toast('请求失败','error');return}
+    if(resultEl)resultEl.textContent=text||'(空输出)';
+    if(mode==='dry'){
+      if(text.indexOf('[dry]')>=0)toast('模拟完成 ✓','ok');else toast('模拟跑有问题，看结果','info');
+    }else{
+      if(text.indexOf('state=0')>=0&&text.indexOf('验证通过')>=0)toast('✓ 评论真·公开！无风控','ok');
+      else if(text.indexOf('exit 7')>=0||text.indexOf('风控预警')>=0)toast('🔒 被 B站风控了！','error');
+      else toast('完成，看结果','info');
+    }
   }catch(e){
     if(resultEl)resultEl.textContent='❌ 网络错误: '+e.message;
     toast('网络错误','error');
@@ -458,6 +494,7 @@ window.cancelEdit = cancelEdit;
 window.refreshTasks = loadTasks;
 window.deleteTask = deleteTask;
 window.runTool = runTool;
+window.runCommentTest = runCommentTest;
 window.showTokenChart = showTokenChart;
 window.toast = toast;
 window.switchSyncTab = function(tab) {

@@ -6,6 +6,7 @@ import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { getTasks, setTasks, getState, markDone, markFail, startScheduler, startFollowWatcher, stopFollowWatcher, getFollowStatus, getNextRun, runTask, switchToAccount, restoreDefaultAccount, getActiveAccount, cleanupAll, spawnFollowSync, getSyncStatus } from './scheduler.mjs'
 import { PATHS } from './config.mjs'
+import { parseSeasonId, resolveBangumi } from '../tools/commands/bangumi.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
@@ -108,6 +109,12 @@ function groupWhaleLog(logs) {
     if (!note) continue
     grouped[d].push({
       kind, target, note,
+      tool: e.tool || '',
+      success: typeof e.success === 'boolean' ? e.success : null,
+      fakeSuccess: !!e.fakeSuccess,
+      quotaBlocked: !!e.quotaBlocked,
+      exitCode: typeof e.exitCode === 'number' ? e.exitCode : null,
+      verifiedState: typeof e.verifiedState === 'number' ? e.verifiedState : null,
       time: toBeijingHM(e.at) || String(e.at || '').slice(11, 16),
     })
   }
@@ -549,6 +556,68 @@ async function api(req, res, pathname) {
     setJson('config.json', cfg)
     return send(res, 200, JSON.stringify({ ok: true }))
   }
+  if (pathname === '/api/comments/status' && req.method === 'GET') {
+    const cfg = getJson('config.json')
+    const guard = getJson('comment-guard.json')
+    const enabled = (!cfg.comments || cfg.comments.enabled !== false)
+    const accounts = getJson('accounts.json').accounts || []
+    const guards = {}
+    for (const a of accounts) {
+      guards[a.id] = guard[a.id] || { date: '', blocked: false, attempts: 0, success: false }
+    }
+    return send(res, 200, JSON.stringify({ enabled, guards, globalSwitch: enabled }))
+  }
+  if ((pathname === '/api/comments/toggle' || pathname === '/api/comments/enable') && req.method === 'POST') {
+    const body = await parseBody(req)
+    const enable = pathname.endsWith('/enable') ? true : (body.enabled !== false)
+    const cfg = getJson('config.json')
+    cfg.comments = cfg.comments || {}
+    cfg.comments.enabled = enable
+    setJson('config.json', cfg)
+    if (enable) {
+      const guard = getJson('comment-guard.json')
+      const today = new Date().toISOString().slice(0, 10)
+      for (const [aid, g] of Object.entries(guard)) {
+        if (g.date === today) {
+          g.blocked = false
+          g.success = false
+          g.attempts = 0
+          g.lastOpBy = 'api/reactivate'
+          g.lastOpTs = Date.now()
+        }
+      }
+      setJson('comment-guard.json', guard)
+    } else {
+      const guard = getJson('comment-guard.json')
+      const accounts = getJson('accounts.json').accounts || []
+      const today = new Date().toISOString().slice(0, 10)
+      for (const a of accounts) {
+        guard[a.id] = guard[a.id] || {}
+        guard[a.id].date = today
+        guard[a.id].blocked = true
+        guard[a.id].attempts = (guard[a.id].attempts || 0) + 1
+        guard[a.id].lastOpBy = 'api/disable'
+        guard[a.id].lastOpTs = Date.now()
+      }
+      setJson('comment-guard.json', guard)
+    }
+    return send(res, 200, JSON.stringify({ ok: true, enabled }))
+  }
+  if (pathname === '/api/comments/reset-guard' && req.method === 'POST') {
+    const guard = getJson('comment-guard.json')
+    const today = new Date().toISOString().slice(0, 10)
+    let count = 0
+    for (const [aid, g] of Object.entries(guard)) {
+      if (g.date === today) {
+        g.blocked = false
+        g.attempts = 0
+        g.success = false
+        count++
+      }
+    }
+    setJson('comment-guard.json', guard)
+    return send(res, 200, JSON.stringify({ ok: true, resetCount: count }))
+  }
   if (pathname === '/creds' && req.method === 'POST') {
     const body = await parseBody(req)
     const creds = getJson('credentials.json')
@@ -732,6 +801,7 @@ async function api(req, res, pathname) {
         time: body.task.time,
         leadMin: body.task.leadMin || 15,
         template: body.task.template || '',
+        noMeme: body.task.noMeme === true,
         ownerRef: body.task.ownerRef || '',
         enabled: body.task.enabled !== false,
         description: body.task.description || '',
@@ -803,6 +873,28 @@ async function api(req, res, pathname) {
   }
   if (pathname === '/tools/feed' && req.method === 'GET') {
     return runTool(res, ['feed'])
+  }
+  if (pathname === '/tools/comment' && req.method === 'POST') {
+    const body = await parseBody(req)
+    const args = ['tools/commands/comment.mjs']
+    let aid = body.oid ? String(body.oid).trim() : ''
+    if (!aid && body.bvid) {
+      try {
+        const v = await fetch('https://api.bilibili.com/x/web-interface/view?bvid=' + encodeURIComponent(String(body.bvid).trim()), {
+          headers: { 'User-Agent': 'Mozilla/5.0', 'Referer': 'https://www.bilibili.com/' }
+        }).then(r => r.json())
+        aid = String(v?.data?.aid || '')
+      } catch {}
+    }
+    args.push('--oid', aid || '0')
+    if (body.bvid) { args.push('--bvid', String(body.bvid).trim()) }
+    if (body.message) { args.push('--message', String(body.message)) }
+    if (body.mode === 'go') { args.push('--go') }
+    else { args.push('--dry') }
+    return spawnCommentTool(res, args)
+  }
+  if (pathname === '/tools/account' && req.method === 'GET') {
+    return runTool(res, ['account'])
   }
 
   if (pathname === '/api/bili/self' && req.method === 'GET') {
@@ -912,11 +1004,11 @@ async function api(req, res, pathname) {
   if (pathname === '/api/accounts/switch' && req.method === 'POST') {
     const body = await parseBody(req)
     const id = body.id
-    const ok = switchToAccount(id)
+    const ok = await switchToAccount(id)
     return send(res, 200, JSON.stringify({ ok, activeId: getActiveAccount() }))
   }
   if (pathname === '/api/accounts/restore' && req.method === 'POST') {
-    const ok = restoreDefaultAccount()
+    const ok = await restoreDefaultAccount()
     return send(res, 200, JSON.stringify({ ok, activeId: getActiveAccount() }))
   }
 
@@ -989,6 +1081,12 @@ async function api(req, res, pathname) {
     const st = getFollowStatus()
     let cfg = {}
     try { cfg = JSON.parse(fs.readFileSync(path.join(PATHS.dataDir, 'follow-config.json'), 'utf8')) } catch {}
+    let mainCfg = {}
+    try { mainCfg = JSON.parse(fs.readFileSync(PATHS.configFile, 'utf8')) } catch {}
+    let coinLast = {}
+    try { coinLast = JSON.parse(fs.readFileSync(path.join(PATHS.dataDir, 'daily-coin-last.json'), 'utf8')) } catch {}
+    let accts = { activeId: '', accounts: [] }
+    try { accts = JSON.parse(fs.readFileSync(path.join(PATHS.dataDir, 'accounts.json'), 'utf8')) } catch {}
     return send(res, 200, JSON.stringify({
       running: st.running,
       pid: st.pid,
@@ -996,6 +1094,11 @@ async function api(req, res, pathname) {
       interval: cfg.interval || 300,
       noComment: !!cfg.noComment,
       onlyWhitelist: !!cfg.onlyWhitelist,
+      ownerMid: mainCfg.bili?.ownerMid || '',
+      ownerName: mainCfg.bili?.ownerName || '',
+      coinLast: coinLast,
+      accounts: accts.accounts?.map(a => ({ id: a.id, role: a.role, name: a.name })) || [],
+      activeAccountId: accts.activeId || '',
     }))
   }
 
@@ -1530,7 +1633,8 @@ async function api(req, res, pathname) {
         return send(res, 500, JSON.stringify({ error: `评论发送失败(code=${code}): ${err.trim() || out.trim()}` }))
       }
       saveAtProcessed(String(atId))
-      fs.appendFileSync(PATHS.whaleLogFile, JSON.stringify({ at: new Date().toISOString(), kind: 'comment', note: `回复主人 @：${content.slice(0, 60)} → ${replyText.slice(0, 80)}`, target: bvid, success: ok, fakeSuccess: fakeSuccess, verifiedState: verifiedState ? Number(verifiedState) : null, exitCode: code }) + '\n')
+      const ac = getActiveAccountCreds()
+      fs.appendFileSync(PATHS.whaleLogFile, JSON.stringify({ at: new Date().toISOString(), kind: 'comment', account: ac.accountId ? String(ac.accountId) : 'default', note: `回复主人 @：${content.slice(0, 60)} → ${replyText.slice(0, 80)}`, target: bvid, success: ok, fakeSuccess: fakeSuccess, verifiedState: verifiedState ? Number(verifiedState) : null, exitCode: code }) + '\n')
       return send(res, 200, JSON.stringify({ ok: true, message: replyText, comment_result: out.trim().slice(0, 300) }))
     } catch (e) {
       return send(res, 500, JSON.stringify({ error: String(e.message) }))
@@ -1704,10 +1808,18 @@ function extractCookie(cookieStr, name) {
   return m ? decodeURIComponent(m[1]) : null
 }
 
-function extractBv(uri) {
+async function extractBv(uri) {
   if (!uri) return ''
   const m = String(uri).match(/BV[0-9A-Za-z]+/)
-  return m ? m[0] : ''
+  if (m) return m[0]
+  const ps = parseSeasonId(uri)
+  if (ps) {
+    try {
+      const r = await resolveBangumi(uri)
+      if (r.ok && r.latest?.bvid) return r.latest.bvid
+    } catch {}
+  }
+  return ''
 }
 
 const AT_PROCESSED_FILE = PATHS.atProcessedFile
@@ -1824,6 +1936,50 @@ function runTool(res, args) {
   child.stdout.on('data', (b) => res.write(b))
   child.stderr.on('data', (b) => res.write(b))
   child.on('close', () => res.end())
+}
+
+function spawnCommentTool(res, args) {
+  res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' })
+  const child = spawn('node', args, {
+    cwd: path.resolve(__dirname, '..'),
+    env: spawnEnv(),
+  })
+  let buf = ''
+  child.stdout.on('data', (b) => { res.write(b); buf += b.toString() })
+  child.stderr.on('data', (b) => { res.write(b); buf += b.toString() })
+  child.on('close', (code) => {
+    res.write('\n\n[exit ' + (code ?? 0) + ']')
+    res.end()
+    try {
+      const ac = getActiveAccountCreds()
+      const fakeSuccess = code === 7
+      const ok = code === 0
+      const verifiedState = (buf.match(/\[state-check\] state=(-?\d+)/) || [])[1] || ''
+      const quotaHit = buf.includes('拒绝发送')
+      const bvCode = (buf.match(/code=(-?\d+)/) || [])[1] || ''
+      const bvMsg = (buf.match(/message=([^\n]+)/) || [])[1] || ''
+      const bvidIdx = args.indexOf('--bvid')
+      const bvid = bvidIdx >= 0 ? args[bvidIdx + 1] : ''
+      const msgIdx = args.indexOf('--message')
+      const msg = msgIdx >= 0 ? args[msgIdx + 1] : '(tool-test)'
+      const isGo = args.includes('--go')
+      const sourceTag = isGo ? 'tool-测试(真发)' : 'tool-测试(dry-run)'
+      fs.appendFileSync(PATHS.whaleLogFile, JSON.stringify({
+        at: new Date().toISOString(),
+        kind: 'comment',
+        account: ac.accountId ? String(ac.accountId) : 'default',
+        note: `评论(${sourceTag}) "${String(msg).slice(0, 30)}" → ${bvid}`.slice(0, 80),
+        target: bvid || '',
+        success: ok,
+        fakeSuccess: fakeSuccess,
+        verifiedState: verifiedState ? Number(verifiedState) : null,
+        exitCode: code ?? 0,
+        bvCode: bvCode ? Number(bvCode) : null,
+        bvMessage: bvMsg || null,
+        quotaBlocked: quotaHit || false,
+      }) + '\n')
+    } catch {}
+  })
 }
 
 const server = http.createServer((req, res) => {
