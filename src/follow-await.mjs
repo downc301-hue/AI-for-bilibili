@@ -1073,7 +1073,9 @@ for (;;) {
             const bvCode = (r.out.match(/code=(-?\d+)/) || [])[1] || ''
             const bvMsg = (r.out.match(/message=([^\n]+)/) || [])[1] || ''
             const verifiedState = (r.out.match(/\[state-check\] state=(-?\d+)/) || [])[1] || ''
-            const quotaHit = r.out.includes('拒绝发送') || r.out.includes('限额闸')
+            // 限额拦截判定：拒绝发送字样 或 gate 拒绝的退出码 2。不能只找"限额闸"
+            // ——comment.mjs 检查通过也打印该标签，曾把真实成功全误标（已改名"限额检查"）
+            const quotaHit = r.exitCode === 2 || r.out.includes('拒绝发送') || r.out.includes('限额闸')
             writeWhaleLog({
               kind: 'comment',
               account: aid,

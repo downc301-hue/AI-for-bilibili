@@ -287,7 +287,9 @@ if (dry) {
 {
   const target = bvid ? `BV:${bvid}` : `oid:${oid}`
   const chk = quota(['check', '--type', 'comment', '--target', target, ...(SHARE ? ['--share'] : AUTO ? ['--auto'] : [])])
-  console.log(`\n[限额闸] ${chk.out}`)
+  // ⚠️ 标签用"限额检查"而非"限额闸"：whale-log 的限额拦截判定靠输出找"限额闸/拒绝发送"
+  // 字样，这里无条件打印（通过也打），曾把 35 条真实成功全误标成"限额拦截"
+  console.log(`\n[限额检查] ${chk.out}`)
   if (chk.code !== 0) {
     console.error('  → 拒绝发送。这是硬约束第 4 条的代码实现，不要绕过（要发请主人当场授权，或改白名单/额度）。')
     process.exit(2)
@@ -399,7 +401,7 @@ if (out.code === 0) {
   // 记账（发出去才算数）
   const rec = quota(['record', '--type', 'comment', '--target', bvid ? `BV:${bvid}` : `oid:${oid}`,
     '--note', message.replace(/\s+/g, ' ').slice(0, 40), ...(SHARE ? ['--share'] : AUTO ? ['--auto'] : [])])
-  console.log(`  [限额闸] ${rec.out}`)
+  console.log(`  [限额检查] ${rec.out}`)
   // 自主 / 分享型 → **自动报备**（把 AGENTS 里的"约定"落到代码里；后端由 config.notify 决定）
   if (AUTO || SHARE) {
     try {

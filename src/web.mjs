@@ -1955,7 +1955,7 @@ function spawnCommentTool(res, args) {
       const fakeSuccess = code === 7
       const ok = code === 0
       const verifiedState = (buf.match(/\[state-check\] state=(-?\d+)/) || [])[1] || ''
-      const quotaHit = buf.includes('拒绝发送')
+      const quotaHit = code === 2 || buf.includes('拒绝发送')
       const bvCode = (buf.match(/code=(-?\d+)/) || [])[1] || ''
       const bvMsg = (buf.match(/message=([^\n]+)/) || [])[1] || ''
       const bvidIdx = args.indexOf('--bvid')
