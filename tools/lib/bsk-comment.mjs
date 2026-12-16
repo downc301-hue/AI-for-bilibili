@@ -1,0 +1,498 @@
+// 浏览器传输层：用本机常驻的 bsk CLI 驱动真实 Edge 发评论，绕开 Node fetch API 的风控。
+// 背景（2026-12-06/07）：同一账号 API 发评被影子屏蔽，浏览器模拟手动可公开 → 瓶颈在请求路径。
+// 已验证（2026-12-07 BV1sXCGzqEUo）：bsk click 真实鼠标点评论框即可激活编辑态，无需人工；
+//   全流程 open → snapshot 定位 → click 评论框 → fill → click 发布 自动跑通，评论公开（第三方可见）。
+// 关键经验：
+//   - click/fill 用 ref + --observation（sync 顶层 observation_id）即可，bsk 派发真实鼠标事件。
+//   - evaluate 严格要 observation/control-context，易失效 → 尽量不用；被动读 DOM 用 --unverified。
+//   - 可见窗口下评论区自然加载，snapshot 即可定位，无需 evaluate 滚动。
+// 仅依赖 bsk daemon 已连接并登录目标账号的 Edge（--browser 锁定，避免发到别的浏览器/账号）。
+//
+// 返回约定与 tools/commands/comment.mjs 对齐：
+//   code 0  → 已发且匿名核验公开
+//   code 7  → 已发但匿名核验被影子（触发熔断）
+//   code 9  → 已发但无法核验（不触发熔断，上层会用 rpid 复查）
+//   code 12 → 浏览器不在线 / 无法建立会话 / 编辑态未激活（跳过，不计熔断、不回退 API）
+import { spawnSync } from 'node:child_process'
+import { readFileSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+
+function sleep(ms) { return new Promise(r => setTimeout(r, ms)) }
+
+function runBsk(bskPath, args, { timeoutMs = 60_000 } = {}) {
+  const r = spawnSync(bskPath, args, { encoding: 'utf8', timeout: timeoutMs, windowsHide: true })
+  const stdout = String(r.stdout || '')
+  const stderr = String(r.stderr || '')
+  return { code: r.status ?? (r.error ? -1 : 0), stdout, stderr, error: r.error ? String(r.error) : '' }
+}
+
+function parseJsonish(text) {
+  const t = String(text || '').trim()
+  if (!t) return null
+  try { return JSON.parse(t) } catch { return null }
+}
+
+// bsk daemon 被 host 重启后不会刷新 daemon.json 里的 pid，status 会直接报错退出，
+// 结果被误判成“浏览器离线”（2026-12-07 31 条、12-12、12-14 均因此 exit 12）。
+// 这里按报错里的真实 pid 自愈一次，再重试 status。
+function healDaemonPid(text) {
+  const m = /daemon\.json pid (\d+) does not match IPC daemon pid (\d+)/.exec(String(text || ''))
+  if (!m) return false
+  try {
+    const f = join(homedir(), '.bsk', 'daemon.json')
+    const j = JSON.parse(readFileSync(f, 'utf8'))
+    j.pid = Number(m[2])
+    writeFileSync(f, JSON.stringify(j, null, 2), 'utf8')
+    return true
+  } catch { return false }
+}
+
+// ── 浏览器在线 + 锁定 Edge 实例（避免发到 Chrome 主号）─────────────────
+function findEdgeBrowser(bskPath) {
+  try {
+    let r = runBsk(bskPath, ['status', '--json'], { timeoutMs: 15_000 })
+    let j = parseJsonish(r.stdout)
+    if (!j || !Array.isArray(j.browsers)) {
+      if (healDaemonPid(r.stdout + '\n' + r.stderr)) {
+        r = runBsk(bskPath, ['status', '--json'], { timeoutMs: 15_000 })
+        j = parseJsonish(r.stdout)
+      }
+    }
+    const edge = (j?.browsers || []).find(b => b.browser_name === 'edge' && !b.unresponsive)
+    return edge?.instance_id || null
+  } catch { return null }
+}
+
+export function bskBrowserOnline(bskPath) {
+  return !!findEdgeBrowser(bskPath)
+}
+
+// ── 快照：拿到带 @eN ref 的 VOM 文本（不需要 observation）─────────────
+function snapshotText(bskPath, scope) {
+  const r = runBsk(bskPath, ['snapshot', '--scope', scope, '--json', '--max-tokens', '14000'], { timeoutMs: 40_000 })
+  const j = parseJsonish(r.stdout)
+  if (j && typeof j.text === 'string') return j.text
+  return r.stdout
+}
+
+// 定位评论输入框：textbox 行 ctx 含「想@的人」/「转发到我的动态」/「妙评」
+function findCommentTextboxRef(text) {
+  const re = /@e(\d+)\s+textbox\b[^\n]*?\[ctx:\s*([^\]]*)\]/g
+  let m
+  while ((m = re.exec(text)) !== null) {
+    const ctx = m[2] || ''
+    if (ctx.includes('想@的人') || ctx.includes('转发到我的动态') || ctx.includes('妙评')) return `@e${m[1]}`
+  }
+  return null
+}
+
+// 定位发布按钮：精确 button "发布"
+function findPublishButtonRef(text) {
+  const m = /@e(\d+)\s+button\s+"发布"/.exec(text || '')
+  return m ? `@e${m[1]}` : null
+}
+
+// ── 动作原语 ────────────────────────────────────────────────────────
+function syncObs(bskPath, scope) {
+  const r = runBsk(bskPath, ['sync', '--scope', scope, '--json'], { timeoutMs: 20_000 })
+  const j = parseJsonish(r.stdout)
+  return j?.observation_id || null
+}
+// click/fill 用 ref + --observation：bsk 派发真实鼠标事件，组件认可
+function clickRef(bskPath, scope, ref) {
+  const o = syncObs(bskPath, scope)
+  const a = ['click', '--scope', scope, '--ref', ref]
+  if (o) a.push('--observation', o)
+  return runBsk(bskPath, a, { timeoutMs: 25_000 })
+}
+function fillRef(bskPath, scope, ref, val) {
+  const o = syncObs(bskPath, scope)
+  const a = ['fill', '--scope', scope, '--ref', ref, '--value', val]
+  if (o) a.push('--observation', o)
+  return runBsk(bskPath, a, { timeoutMs: 30_000 })
+}
+// 被动读 DOM / 暂停视频 / 滚动：--unverified 跳过 observation 校验（新鲜会话控制上下文有效）
+function evalU(bskPath, scope, expr) {
+  return runBsk(bskPath, ['evaluate', '--scope', scope, '--unverified', expr], { timeoutMs: 25_000 })
+}
+// evalU 不加 --json：stdout 即 value 的序列化，直接 parse
+function evalValue(bskPath, scope, expr) {
+  return parseJsonish(evalU(bskPath, scope, expr).stdout) || null
+}
+
+// 发评收尾：先停播，再关闭该 scope 绑定的会话窗口（否则视频会留在 Agent Window 里继续播）
+function stopAndCloseVideo(bskPath, scope) {
+  try {
+    evalU(bskPath, scope, `(()=>{const x=document.querySelector('video');if(x)try{x.pause()}catch(e){}return true})()`)
+  } catch {}
+  try {
+    runBsk(bskPath, ['close', '--scope', scope, '--json'], { timeoutMs: 15_000 })
+  } catch {}
+}
+
+// 完整播放：1.25x 静音真播，轮询到 95%/ended 算看完，软上限防超长死等。
+// 2026-12-12 实测：窗口最小化 120s 内视频仍稳定 1.25x 播放，最小化不影响观看；
+// 真正受影响的是「评论区懒加载」——页面 hidden 时不会加载，见下方可见性修复。
+export async function watchVideoFull(bskPath, scope, { rate = 1.25, maxMs = 20 * 60 * 1000, targetRatio = 0.95 } = {}) {
+  // 等 video 元素出现
+  let v = null
+  for (let i = 0; i < 10; i++) {
+    v = evalValue(bskPath, scope, `(()=>{const x=document.querySelector('video');return x?{dur:x.duration||0,ct:x.currentTime||0,paused:x.paused}:null})()`)
+    if (v) break
+    await sleep(1500)
+  }
+  if (!v) return { ok: false, error: 'video-not-found', watchedSec: 0 }
+  const dur = Number(v.dur) || 0
+  // 设静音 + 倍速 + 真播（evaluate 写入 video 属性已验证生效）
+  evalValue(bskPath, scope, `(()=>{const x=document.querySelector('video');if(x){x.muted=true;x.playbackRate=${rate};x.play().catch(()=>{})}return true})()`)
+  const start = Date.now()
+  let lastCt = Number(v.ct) || 0
+  while (Date.now() - start < maxMs) {
+    await sleep(3000)
+    const s = evalValue(bskPath, scope, `(()=>{const x=document.querySelector('video');if(!x)return null;return {ct:x.currentTime||0,dur:x.duration||0,ended:x.ended,paused:x.paused,muted:x.muted,rate:x.playbackRate}})()`)
+    if (!s) return { ok: false, error: 'video-gone', watchedSec: Math.round(lastCt) }
+    const ct = Number(s.ct) || 0
+    const d = Number(s.dur) || dur
+    // 卡住/暂停恢复（窗口切后台或被其他逻辑暂停时，重新拉起）
+    if (s.paused || ct <= lastCt) {
+      evalValue(bskPath, scope, `(()=>{const x=document.querySelector('video');if(x){x.muted=true;x.playbackRate=${rate};x.play().catch(()=>{})}return true})()`)
+    }
+    lastCt = ct
+    if (s.ended || (d > 0 && ct / d >= targetRatio)) {
+      return { ok: true, watchedSec: Math.round(ct), duration: Math.round(d), ended: !!s.ended }
+    }
+  }
+  // 软上限到：停止播放，继续发评（不阻断）
+  evalValue(bskPath, scope, `(()=>{const x=document.querySelector('video');if(x)try{x.pause()}catch(e){}return true})()`)
+  return { ok: true, watchedSec: Math.round(lastCt), duration: Math.round(dur), timedOut: true }
+}
+
+// ── 从页面组件 state 读刚发评论的 rpid（--unverified，失败则空）─────────
+function readNewRpid(bskPath, scope, botMid, needle) {
+  const expr = `(()=>{
+    const h=document.querySelector('bili-comments'); if(!h) return '[]';
+    const out=[];
+    const wr=n=>{ if(!n)return; try{ const d=n.__data; if(d&&d.rpid){ out.push({rpid:String(d.rpid),mid:String(d.mid||(d.member&&d.member.mid)||''),msg:String((d.content&&d.content.message)||d.message||'').slice(0,40)}); } }catch{} if(n.shadowRoot)wr(n.shadowRoot); if(n.childNodes)n.childNodes.forEach(wr); };
+    wr(h);
+    return JSON.stringify(out.slice(0,15));
+  })()`
+  const r = evalU(bskPath, scope, expr)
+  const items = parseJsonish(r.stdout.trim()) || []
+  const midStr = String(botMid || '')
+  const needleStr = String(needle || '').slice(0, 6)
+  let hit = items.find(x => midStr && x.mid === midStr && x.msg.includes(needleStr))
+  if (!hit) hit = items.find(x => x.mid === midStr)
+  if (!hit && needleStr) hit = items.find(x => x.msg.includes(needleStr))
+  return hit ? hit.rpid : ''
+}
+
+// ── 匿名核验公开性（无 cookie；限流 -352 → unknown）───────────────────
+async function checkPublic(aid, rpid, botMid, needle, replyType = 1) {
+  const headers = { 'user-agent': UA, referer: 'https://www.bilibili.com/' }
+  let reachable = false, found = false
+  const rpidStr = String(rpid || '')
+  const needleStr = String(needle || '').slice(0, 6)
+  const hit = (list) => {
+    for (const x of list) {
+      if (rpidStr && String(x.rpid) === rpidStr) return true
+      if (botMid && String(x.member?.mid) === String(botMid) && needleStr && String(x.content?.message || '').includes(needleStr)) return true
+    }
+    return false
+  }
+  // 专栏/图文走老分页接口（type=12 不支持 reply/main 的 mode/next 游标）
+  if (Number(replyType) !== 1) {
+    for (let p = 1; p <= 8; p++) {
+      try {
+        const res = await fetch(`https://api.bilibili.com/x/v2/reply?type=${Number(replyType)}&oid=${aid}&sort=2&pn=${p}&ps=20`, { headers })
+        const j = await res.json()
+        if (j.code !== 0) break
+        reachable = true
+        const list = j.data?.replies || []
+        if (hit(list)) { found = true; break }
+        if (!list.length) break
+      } catch { break }
+      await sleep(300)
+    }
+    if (found) return 'visible'
+    return reachable ? 'shadow' : 'unknown'
+  }
+  for (const mode of [2, 0, 3]) {
+    let next = 0
+    for (let p = 0; p < 8; p++) {
+      try {
+        const res = await fetch(`https://api.bilibili.com/x/v2/reply/main?type=1&oid=${aid}&mode=${mode}&next=${next}&ps=20&plat=1`, { headers })
+        const j = await res.json()
+        if (j.code !== 0) break
+        reachable = true
+        const list = j.data?.replies || []
+        for (const x of list) {
+          if (rpidStr && String(x.rpid) === rpidStr) { found = true; break }
+          if (!found && botMid && String(x.member?.mid) === String(botMid) && needleStr && String(x.content?.message || '').includes(needleStr)) { found = true; break }
+        }
+        if (found) break
+        if (j.data?.cursor?.is_end) break
+        next = j.data?.cursor?.next
+        if (!next) break
+      } catch { break }
+      await sleep(300)
+    }
+    if (found) break
+  }
+  if (found) return 'visible'
+  if (reachable) return 'shadow'
+  return 'unknown'
+}
+
+/**
+ * 把 Edge 窗口真正激活到前台。
+ * 背景（2026-12-14 实测）：窗口被遮挡或不在前台时，Chromium 把页面判为 hidden，
+ * B 站评论区懒加载不触发 → snapshot 里根本没有 textbox → 只能 exit 12。
+ * bsk 的 --focus 常被 Windows 前台锁拒绝，这里用 Alt 解锁 + AttachThreadInput + SetWindowPos 兜底。
+ */
+const FOCUS_PS = `
+$ErrorActionPreference='SilentlyContinue'
+Add-Type -Namespace N -Name W -MemberDefinition @'
+[DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr l);
+public delegate bool EnumProc(IntPtr h, IntPtr l);
+[DllImport("user32.dll")] public static extern int GetWindowText(IntPtr h, System.Text.StringBuilder s, int n);
+[DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+[DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int n);
+[DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+[DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr h);
+[DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
+[DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+[DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+[DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+[DllImport("user32.dll")] public static extern bool AttachThreadInput(uint a, uint b, bool f);
+[DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, IntPtr extra);
+[DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+[DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
+[DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+[DllImport("user32.dll")] public static extern void mouse_event(uint f, uint dx, uint dy, uint d, IntPtr e);
+public struct RECT { public int L,T,R,B; }
+public struct POINT { public int X,Y; }
+'@
+$want = $env:BSK_WIN_TITLE
+$script:found = [IntPtr]::Zero
+$cb = [N.W+EnumProc]{ param($h,$l)
+  if([N.W]::IsWindowVisible($h)){
+    $pp = [uint32]0
+    [void][N.W]::GetWindowThreadProcessId($h,[ref]$pp)
+    $pn = (Get-Process -Id $pp -ErrorAction SilentlyContinue).ProcessName
+    if($pn -eq 'msedge'){
+      if(-not $want){ $script:found = $h; return $false }
+      $sb = New-Object System.Text.StringBuilder 512
+      [void][N.W]::GetWindowText($h,$sb,512)
+      if($sb.ToString().Contains($want)){ $script:found = $h; return $false }
+    }
+  }
+  return $true
+}
+[void][N.W]::EnumWindows($cb,[IntPtr]::Zero)
+if($script:found -eq [IntPtr]::Zero){ "NOTFOUND"; exit 1 }
+$h = $script:found
+[N.W]::keybd_event(0x12,0,0,[IntPtr]::Zero)
+[N.W]::keybd_event(0x12,0,2,[IntPtr]::Zero)
+[void][N.W]::ShowWindow($h,9)
+$fg = [N.W]::GetForegroundWindow()
+$pp2 = [uint32]0
+$tf = [N.W]::GetWindowThreadProcessId($fg,[ref]$pp2)
+$tc = [N.W]::GetCurrentThreadId()
+[void][N.W]::AttachThreadInput($tc,$tf,$true)
+[void][N.W]::SetWindowPos($h,[IntPtr](-1),0,0,0,0,(0x0001 -bor 0x0002))
+[void][N.W]::SetWindowPos($h,[IntPtr](-2),0,0,0,0,(0x0001 -bor 0x0002))
+[void][N.W]::BringWindowToTop($h)
+[void][N.W]::SetForegroundWindow($h)
+[void][N.W]::AttachThreadInput($tc,$tf,$false)
+# 模拟一次真实鼠标点击（标题栏）：只有真实输入事件才会让 Chromium 重新计算可见性，
+# 2026-12-16 实测：仅 SetForegroundWindow 后页面仍是 hidden，人工点一下才变 visible。
+$r = New-Object N.W+RECT
+[void][N.W]::GetWindowRect($h,[ref]$r)
+$old = New-Object N.W+POINT
+[void][N.W]::GetCursorPos([ref]$old)
+[void][N.W]::SetCursorPos([int](($r.L+$r.R)/2), [int]($r.T+14))
+Start-Sleep -Milliseconds 180
+[N.W]::mouse_event(0x0002,0,0,0,[IntPtr]::Zero)
+Start-Sleep -Milliseconds 80
+[N.W]::mouse_event(0x0004,0,0,0,[IntPtr]::Zero)
+Start-Sleep -Milliseconds 400
+[void][N.W]::SetCursorPos($old.X,$old.Y)
+Start-Sleep -Milliseconds 500
+$fg2 = [N.W]::GetForegroundWindow()
+"hwnd=$h iconic=" + [N.W]::IsIconic($h) + " isForeground=" + ($fg2 -eq $h)
+`
+
+function focusEdgeWindow(titleSub) {
+  try {
+    const r = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', FOCUS_PS], {
+      encoding: 'utf8', timeout: 20_000, windowsHide: true,
+      env: { ...process.env, BSK_WIN_TITLE: String(titleSub || '') },
+    })
+    return String(r.stdout || r.stderr || '').trim().replace(/\s+/g, ' ').slice(0, 120) || '(no-output)'
+  } catch (e) { return 'ERR ' + String(e).slice(0, 80) }
+}
+
+/**
+ * 用浏览器发一条评论（全自动，真实鼠标事件）。
+ * @returns {Promise<{code:number,out:string,rpid:string}>}
+ */
+export async function sendCommentViaBrowser({ bskPath, scope, bvid, aid, message, botMid, dryRun = false, watch = {}, onEvent = null, url: urlOverride = '', replyType = 1 }) {
+  const lines = []
+  const log = (s) => { lines.push(s) }
+  // 过程事件（可选）：用来把「打开→观看→激活评论框→发布→取 rpid→核验」写进日记，便于事后看效果
+  const emit = (stage, note, extra = {}) => { try { if (onEvent) onEvent({ stage, note, ...extra }) } catch {} }
+  // 完整播放配置（默认 1.25x 静音、95%/ended 算看完、软上限 20min）；传 watch.enabled=false 跳过
+  const wOpt = { enabled: true, rate: 1.25, maxMs: 20 * 60 * 1000, targetRatio: 0.95, ...watch }
+
+  const edgeId = findEdgeBrowser(bskPath)
+  if (!edgeId) {
+    log('browser-offline: 无已连接的 Edge 浏览器')
+    return { code: 12, out: lines.join('\n'), rpid: '' }
+  }
+  // 独立 scope，避免复用控制上下文已过期的旧会话
+  const sc = `${scope || 'doubao-bot'}-${Date.now().toString(36).slice(-4)}`
+
+  const url = urlOverride || `https://www.bilibili.com/video/${bvid}`
+  const open = runBsk(bskPath, ['open', '--scope', sc, '--browser', edgeId, '--focus', '--json', url, '--wait-until', 'networkidle', '--timeout-ms', '30000', '--max-tokens', '3000'], { timeoutMs: 45_000 })
+  if (open.code !== 0 && !parseJsonish(open.stdout)) {
+    const hint = (open.stderr || open.stdout || '').slice(0, 120)
+    if (/collaboration|confirm|borrow|cooperate/i.test(hint)) log(`browser-blocked: 需人工协作（${hint.replace(/\n/g, ' ')}）`)
+    else log(`browser-open-fail(code=${open.code}): ${hint.replace(/\n/g, ' ')}`)
+    return { code: 12, out: lines.join('\n'), rpid: '' }
+  }
+  log(`browser-open: ${url} (edge=${edgeId}, scope=${sc})`)
+
+  // 页面必须是 visible，评论区才会懒加载；被遮挡/不在前台时 Chromium 会判 hidden
+  let vis = String(evalU(bskPath, sc, 'document.visibilityState').stdout || '').trim() || 'unknown'
+  if (vis !== 'visible') {
+    const title = evalValue(bskPath, sc, 'JSON.stringify(document.title)') || ''
+    log(`browser-visibility: ${vis} → 尝试激活 Edge 窗口`)
+    const fr = focusEdgeWindow(String(title).slice(0, 40))
+    log(`browser-focus: ${fr}`)
+    await sleep(1500)
+    vis = String(evalU(bskPath, sc, 'document.visibilityState').stdout || '').trim() || 'unknown'
+    log(`browser-visibility-after: ${vis}`)
+    // 仍不可见：把本会话的标签页真正切到前台（bsk open 常把新标签开成后台页 → 页面 hidden）
+    if (vis !== 'visible') {
+      const sync = parseJsonish(runBsk(bskPath, ['sync', '--scope', sc, '--json'], { timeoutMs: 20_000 }).stdout)
+      const tabId = sync?.observation?.tab_id
+      const sid = sync?.session_id
+      if (tabId) {
+        const sel = runBsk(bskPath, ['tab', 'select', String(tabId), ...(sid ? ['--session', String(sid)] : [])], { timeoutMs: 15_000 })
+        log(`browser-tab-select: ${(sel.stdout || sel.stderr || '').slice(0, 80).replace(/\s+/g, ' ')}`)
+        await sleep(1500)
+        vis = String(evalU(bskPath, sc, 'document.visibilityState').stdout || '').trim() || 'unknown'
+        log(`browser-visibility-after-tabselect: ${vis}`)
+      }
+    }
+  }
+  emit('visibility', vis)
+  if (vis !== 'visible') log('browser-visibility-warn: 页面可见性仍为 hidden（评论区可能不加载；若下方能定位到 textbox 则无影响）')
+
+  try {
+  // 完整播放完再评论（1.25x 静音真播；95%/ended 算看完；软上限 20min 防超长死等）
+  if (wOpt.enabled) {
+    const w = await watchVideoFull(bskPath, sc, wOpt)
+    if (w.ok) log(`browser-watch: 播放完成 ${w.watchedSec}/${w.duration}s${w.ended ? ' (ended)' : w.timedOut ? ' (软上限停止)' : ''}`)
+    else log(`browser-watch: 播放未完成（${w.error}），继续评论`)
+    emit('watch', `观看 ${w.watchedSec || 0}/${w.duration || 0}s`, {
+      watchedSec: w.watchedSec || 0, duration: w.duration || 0, ended: !!w.ended, timedOut: !!w.timedOut,
+    })
+  } else {
+    await sleep(3500 + Math.floor(Math.random() * 2000))
+  }
+  // 滚到评论区
+  evalU(bskPath, sc, `(()=>{const h=document.querySelector('bili-comments');if(h)h.scrollIntoView({block:'center'});else window.scrollTo(0,Math.floor(window.innerHeight*0.75));return true})()`)
+  await sleep(2000)
+
+  // 定位评论输入框（可见窗口下评论区自然加载）
+  let textboxRef = null
+  for (let i = 0; i < 6; i++) {
+    textboxRef = findCommentTextboxRef(snapshotText(bskPath, sc))
+    if (textboxRef) break
+    evalU(bskPath, sc, `(()=>{const h=document.querySelector('bili-comments');if(h)h.scrollIntoView({block:'center'});return true})()`)
+    await sleep(3500)
+  }
+  if (!textboxRef) {
+    log('browser-comment-box-not-found: 评论输入框未加载')
+    return { code: 12, out: lines.join('\n'), rpid: '' }
+  }
+  log(`browser-textbox: ${textboxRef}`)
+  emit('box', `评论框 ${textboxRef}`)
+
+  // 真实鼠标点评论框 → 激活编辑态（关键：bsk click 即可，无需人工）
+  const ck = clickRef(bskPath, sc, textboxRef)
+  if (ck.code !== 0) {
+    log(`browser-click-textbox-fail(code=${ck.code}): ${(ck.stderr || ck.stdout).slice(0, 120).replace(/\n/g, ' ')}`)
+    return { code: 12, out: lines.join('\n'), rpid: '' }
+  }
+  emit('activate', '评论框已激活')
+  await sleep(2000)
+
+  // 填入文案（编辑态激活后重新定位）
+  const fillTarget = findCommentTextboxRef(snapshotText(bskPath, sc)) || textboxRef
+  const fl = fillRef(bskPath, sc, fillTarget, message)
+  if (fl.code !== 0) {
+    log(`browser-fill-fail(code=${fl.code}): ${(fl.stderr || fl.stdout).slice(0, 120).replace(/\n/g, ' ')}`)
+    return { code: 12, out: lines.join('\n'), rpid: '' }
+  }
+  log('browser-fill: ok')
+  emit('fill', '文案已填入')
+  await sleep(1200)
+
+  // 找发布按钮（编辑态激活后应出现）并真实点击，只点一次
+  let pubRef = null
+  for (let i = 0; i < 4; i++) {
+    pubRef = findPublishButtonRef(snapshotText(bskPath, sc))
+    if (pubRef) break
+    await sleep(1500)
+  }
+  if (!pubRef) {
+    log('browser-publish-button-not-found: 编辑态未激活')
+    return { code: 12, out: lines.join('\n'), rpid: '' }
+  }
+  if (dryRun) {
+    log(`browser-dry-run: 发布按钮已定位 ${pubRef}，编辑态激活正常，未执行发布`)
+    const out = [`code=0`, `rpid=`, `transport=browser`, `dry-run=ok`, ...lines]
+    return { code: 0, out: out.join('\n'), rpid: '' }
+  }
+  // 发布前先发 intent：即使进程之后被超时杀掉，日记里也留下"这条评论点过发布"的痕迹
+  emit('intent', message)
+  const cp = clickRef(bskPath, sc, pubRef)
+  if (cp.code !== 0) {
+    log(`browser-click-publish-fail(code=${cp.code}): ${(cp.stderr || cp.stdout).slice(0, 120).replace(/\n/g, ' ')}`)
+    return { code: 12, out: lines.join('\n'), rpid: '' }
+  }
+  log(`browser-published: clicked ${pubRef} at ${new Date().toISOString()}`)
+  emit('publish', `已点击发布 ${pubRef}`)
+
+  // 读 rpid（新鲜会话 --unverified；失败不致命，匿名核验可用 mid+文本匹配）
+  let rpid = ''
+  for (let i = 0; i < 4; i++) {
+    await sleep(2500)
+    rpid = readNewRpid(bskPath, sc, botMid, message)
+    if (rpid) break
+  }
+  log(`browser-rpid: ${rpid || '(未取到)'}`)
+  emit('rpid', rpid || '(未取到)')
+
+  // 匿名核验，定 exit code
+  const status = await checkPublic(aid, rpid, botMid, message, replyType)
+  log(`[state-check] anonymous=${status}`)
+  emit('verify', status)
+  let code
+  if (status === 'visible') code = 0
+  else if (status === 'shadow') code = 7
+  else code = 9
+
+  const outParts = [`code=${code}`, `rpid=${rpid || ''}`, `transport=browser`, `[state-check] state=${status}`, ...lines]
+  return { code, out: outParts.join('\n'), rpid }
+  } finally {
+    // 发完评论（无论成功/失败/干跑）都停播并关闭视频窗口，避免视频留在后台继续播
+    stopAndCloseVideo(bskPath, sc)
+  }
+}

@@ -62,6 +62,18 @@ async function saveTask(){
   }
 }
 
+async function loadTaskBrief(){
+  var box=document.getElementById('task-brief-box');
+  if(!box)return;
+  box.textContent='检查中...（会验证账号 Cookie，约 2-3 秒）';
+  try{
+    var r=await fetch('/api/task-brief?format=md');
+    box.textContent=await r.text();
+  }catch(e){
+    box.textContent='简报加载失败：'+e.message;
+  }
+}
+
 async function loadTasks(){
   var list=await fetch('/api/tasks').then(function(r){return r.json()});
   var wrap=document.getElementById('task-list');
@@ -242,6 +254,7 @@ async function runCommentTest(mode){
 }
 
 loadTasks();
+loadTaskBrief();
 loadAllOverviews();
 setInterval(function(){loadTasks();loadAllOverviews()},30000);
 
@@ -488,6 +501,7 @@ async function showTokenChart(){
 }
 
 // --- 导出到全局 ---
+window.loadTaskBrief = loadTaskBrief;
 window.saveTask = saveTask;
 window.editTask = editTask;
 window.cancelEdit = cancelEdit;

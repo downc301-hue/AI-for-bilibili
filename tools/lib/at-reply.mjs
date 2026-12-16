@@ -16,6 +16,9 @@ import https from 'node:https'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { PATHS } from '../../src/config.mjs'
+import { getWebTicket } from './web-ticket.mjs'
+import { loadCreds, buildBiliCookie, biliUserAgent, biliSecChUa } from './creds.mjs'
+import { watchVideo } from './watch.mjs'
 
 const DATA_DIR = PATHS.dataDir
 const AT_PROCESSED_FILE = path.join(DATA_DIR, 'at-processed.json')
@@ -25,43 +28,21 @@ function getJson(name) {
   try { return JSON.parse(fs.readFileSync(p, 'utf8')) } catch { return {} }
 }
 
+// 统一走 creds.mjs 的 loadCreds（返回带设备指纹字段的完整对象：_uuid / DedeUserID / userAgent 等），
+// 取不到时回退 credentials.json 原始内容（buildBiliCookie 会自动跳过缺失字段）。
 function getCreds() {
-  const accPath = path.join(DATA_DIR, 'accounts.json')
-  try {
-    if (fs.existsSync(accPath)) {
-      const j = JSON.parse(fs.readFileSync(accPath, 'utf8'))
-      const aid = j.activeId || j.defaultId
-      if (aid) {
-        const list = Array.isArray(j.accounts) ? j.accounts : []
-        const acc = list.find(a => String(a.id) === String(aid))
-        if (acc && acc.sessdata) {
-          return {
-            sessdata: acc.sessdata,
-            bili_jct: acc.bili_jct || acc.biliJct || '',
-            buvid3: acc.buvid3 || '',
-            buvid4: acc.buvid4 || '',
-            buvid_fp: acc.buvid_fp || '',
-            b_lsid: acc.b_lsid || '',
-            biliJct: acc.bili_jct || acc.biliJct || '',
-          }
-        }
-      }
-    }
-  } catch {}
-  return getJson('credentials.json')
+  try { return loadCreds() } catch { return getJson('credentials.json') }
 }
 
-// ── B站请求头 ──
+// ── B站请求头（统一指纹：完整 Cookie + 对齐浏览器的 UA / Client Hints）──
 export function biliReqHeaders() {
   const creds = getCreds()
-  const sess = creds.sessdata
-  const jj = creds.bili_jct || creds.biliJct || ''
-  const buvid3 = creds.buvid3 || ''
-  if (!sess) return null
+  if (!creds || !creds.sessdata) return null
   return {
-    'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+    'user-agent': biliUserAgent(creds),
     referer: 'https://www.bilibili.com/',
-    cookie: 'SESSDATA=' + decodeURIComponent(sess) + '; bili_jct=' + jj + '; buvid3=' + buvid3,
+    cookie: buildBiliCookie(creds),
+    ...biliSecChUa(creds),
   }
 }
 
@@ -141,7 +122,8 @@ export async function checkAlreadyReplied(H, aid, rootId, sourceId, myMid) {
       if (replies.some(c => String(c.member?.mid) === String(myMid))) return true
     }
     // 2. 查顶层评论（图片评论降级后走顶层，/x/v2/reply/main）
-    const r2 = await fetch(`https://api.bilibili.com/x/v2/reply/main?type=1&oid=${aid}&mode=3&ps=20`, { headers: H })
+    // mode=0 按时间排序，新回复在第一页；mode=3 是按热度，0 赞的新回复会被漏掉。
+    const r2 = await fetch(`https://api.bilibili.com/x/v2/reply/main?type=1&oid=${aid}&mode=0&ps=20`, { headers: H })
     const j2 = await r2.json()
     if (j2.code === 0) {
       const replies = j2.data?.replies || []
@@ -193,43 +175,60 @@ export function pickMeme(content, replyText) {
   return best
 }
 
-// 上传表情图到 B站图床（带缓存，同一文件只传一次）
-export async function uploadMeme(fileName) {
+const MIME_BY_EXT = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.bmp': 'image/bmp',
+}
+
+// 上传任意本地图片到 B站图床（带缓存，同一 cacheKey 只传一次）
+// cacheKey 由调用方决定：表情包用文件名，角色素材用 `mat:<id>`
+export async function uploadImageFile(filePath, cacheKey) {
+  const key = String(cacheKey || path.basename(filePath))
   const cache = loadMemeCache()
-  if (cache[fileName]?.img_src) return cache[fileName]
+  if (cache[key]?.img_src) return cache[key]
   const creds = getCreds()
-  const sess = creds.sessdata
   const jct = creds.bili_jct || creds.biliJct || ''
-  const buvid3 = creds.buvid3 || ''
-  const filePath = path.join(MEME_DIR, fileName)
   if (!fs.existsSync(filePath)) return null
   const buf = fs.readFileSync(filePath)
+  const ext = path.extname(filePath).toLowerCase()
+  const mime = MIME_BY_EXT[ext] || 'image/png'
+  const uploadName = path.basename(filePath) || ('upload' + (ext || '.png'))
   // 参考 tools/commands/dynamic-image.mjs 的真实上传链路
   const form = new FormData()
-  form.append('file_up', new Blob([buf], { type: 'image/png' }), 'upload.png')
+  form.append('file_up', new Blob([buf], { type: mime }), uploadName)
   form.append('category', 'daily')
   form.append('csrf', jct)
   const r = await fetch('https://api.bilibili.com/x/dynamic/feed/draw/upload_bfs', {
     method: 'POST',
     headers: {
-      'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      'user-agent': biliUserAgent(creds),
       referer: 'https://t.bilibili.com/',
-      cookie: 'SESSDATA=' + decodeURIComponent(sess) + '; bili_jct=' + jct + '; buvid3=' + buvid3,
+      cookie: buildBiliCookie(creds),
+      ...biliSecChUa(creds),
     },
     body: form,
   })
   const text = await r.text()
   let j
-  try { j = JSON.parse(text) } catch { console.log('[meme-upload] non-JSON response, HTTP ' + r.status); return null }
-  if (j.code !== 0 || !j.data?.image_url) { console.log('[meme-upload] fail:', j.code, j.message); return null }
+  try { j = JSON.parse(text) } catch { console.log('[img-upload] non-JSON response, HTTP ' + r.status); return null }
+  if (j.code !== 0 || !j.data?.image_url) { console.log('[img-upload] fail:', j.code, j.message); return null }
   const info = {
     img_src: j.data.image_url,
     img_width: j.data.image_width || 300,
     img_size: j.data.img_size || Math.ceil(buf.length / 1024),
   }
-  cache[fileName] = info
+  cache[key] = info
   saveMemeCache(cache)
   return info
+}
+
+// 上传表情图到 B站图床（带缓存，同一文件只传一次）
+export async function uploadMeme(fileName) {
+  return uploadImageFile(path.join(MEME_DIR, fileName), fileName)
 }
 
 // 直接调 /x/v2/reply/add 发评论（支持 pictures 图片评论）
@@ -258,18 +257,20 @@ async function wbiSign(params, cookieHeader) {
   } catch { return null }
 }
 
-export async function sendCommentDirect({ aid, bvid, message, root, parent, pictures }) {
+export async function sendCommentDirect({ aid, bvid, message, root, parent, pictures, skipWatch = false }) {
   const creds = getCreds()
-  const sess = creds.sessdata
   const jct = creds.bili_jct || creds.biliJct || ''
-  const buvid3 = creds.buvid3 || ''
-  const cookieHeader = 'SESSDATA=' + decodeURIComponent(sess) + '; bili_jct=' + jct + '; buvid3=' + buvid3
+  // 浏览器一定同时带 SESSDATA + DedeUserID + buvid* + _uuid；统一走 buildBiliCookie 避免漏字段
+  let cookieHeader = buildBiliCookie(creds)
+  const webTicket = await getWebTicket(cookieHeader)
+  if (webTicket) cookieHeader += '; bili_ticket=' + webTicket
   const params = {
     type: '1',
     oid: String(aid),
     message: message || '分享图片',
     plat: '1',
     csrf: jct,
+    ordering: 'heat',
   }
   if (root) params.root = String(root)
   if (parent) params.parent = String(parent)
@@ -278,46 +279,85 @@ export async function sendCommentDirect({ aid, bvid, message, root, parent, pict
   const url = signed
     ? `https://api.bilibili.com/x/v2/reply/add?w_rid=${signed.w_rid}&wts=${signed.wts}`
     : 'https://api.bilibili.com/x/v2/reply/add'
+  // 提交前预热：真人先看一会儿视频（playurl + heartbeat），再发评论；
+  // 调用方已经看过（如 run-task-direct）时传 skipWatch=true，避免重复观看。
+  if (bvid && !skipWatch) {
+    try { await watchVideo({ bvid, aid, minSec: 20, maxSec: 50, label: '回复前观看' }) } catch {}
+  }
+  // 再打开视频页、拉评论区，最后才发评论
+  try {
+    if (bvid) {
+      await fetch(`https://www.bilibili.com/video/${bvid}/`, {
+        headers: { 'user-agent': biliUserAgent(creds), referer: 'https://www.bilibili.com/', cookie: cookieHeader, ...biliSecChUa(creds) },
+      })
+    }
+    await fetch(`https://api.bilibili.com/x/v2/reply/main?type=1&oid=${aid}&mode=2&next=0&plat=1`, {
+      headers: { 'user-agent': 'Mozilla/5.0' },
+    })
+    await new Promise(s => setTimeout(s, 400))
+  } catch {}
+  const postedAt = Math.floor(Date.now() / 1000)
   const r = await fetch(url, {
     method: 'POST',
     headers: {
-      'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      'user-agent': biliUserAgent(creds),
       referer: bvid ? `https://www.bilibili.com/video/${bvid}/` : 'https://www.bilibili.com/',
       origin: 'https://www.bilibili.com',
       'content-type': 'application/x-www-form-urlencoded',
       cookie: cookieHeader,
+      ...biliSecChUa(creds),
     },
     body: new URLSearchParams(params).toString(),
   })
   const j = await r.json()
   if (j?.code === 0 && j?.data?.rpid) {
     const rpid = String(j.data.rpid_str ?? j.data.rpid)
-    // B站评论写入有 1-3s 延迟，且带发布者 Cookie 查询会看到"仅自己可见"的评论，
-    // 无法识别影子拦截——必须匿名、按时间排序、重试 3 次，才是真正的公开可见性验证。
-    // ⚠️ 只有"列表可达但查不到"才能判假成功；列表本身被拦（HTML 反爬页/code≠0）是
-    // 验证不可达（IP 限流等），不得误判成假成功——否则探针会被白白烧掉。
+    // B站评论写入有 5-30s 延迟，且带发布者 Cookie 查询会看到"仅自己可见"的评论，
+    // 无法识别影子拦截——必须匿名验证。
+    // ⚠️ 2026-11-13 实测：reply/reply?root=<rpid> 对影子评论也返回 state=0，不可靠！
+    //   唯一可靠的方式是查 reply/main 公开列表——评论在列表里才是真公开。
+    //   新集刚上线时分页会乱，评论可能落在第 2-4 页且延迟数分钟（2026-11-14 实测）。
     let hitState = -2
     let gotListing = false
-    for (let i = 0; i < 3; i++) {
+    let covered = false
+    const WAITS = [10, 20, 30, 45, 60]
+    for (let i = 0; i <= WAITS.length; i++) {
+      if (i > 0) await new Promise(s => setTimeout(s, WAITS[i - 1] * 1000))
       try {
-        const chk = await fetch(`https://api.bilibili.com/x/v2/reply/main?type=1&oid=${aid}&mode=3&next=0&plat=1`, {
-          headers: { 'user-agent': 'Mozilla/5.0' },
-        })
-        const t = await chk.text()
-        if (!t.trimStart().startsWith('<')) {
+        // mode=2 才是"按最新排序"；mode=0/3 是热门，刚发的评论不在里面（2026-11-18 实测）
+        // 分页用上一页返回的 cursor.next，页码当 next 会错位
+        let next = 0
+        let oldest = null
+        for (let page = 0; page < 6; page++) {
+          const chk = await fetch(`https://api.bilibili.com/x/v2/reply/main?type=1&oid=${aid}&mode=2&next=${next}&plat=1`, {
+            headers: { 'user-agent': 'Mozilla/5.0' },
+          })
+          const t = await chk.text()
+          if (t.trimStart().startsWith('<')) break
           const chkJ = JSON.parse(t)
-          if (chkJ?.code === 0) {
-            gotListing = true
-            const hit = (chkJ?.data?.replies ?? []).find(x => String(x.rpid) === rpid)
-            if (hit) { hitState = Number(hit.state); break }
-          }
+          if (chkJ?.code !== 0) break
+          gotListing = true
+          const list = chkJ?.data?.replies ?? []
+          if (!list.length) break
+          for (const x of list) { const c = Number(x.ctime); if (c && (oldest === null || c < oldest)) oldest = c }
+          const hit = list.find(x => String(x.rpid) === rpid)
+          if (hit) { hitState = Number(hit.state); break }
+          const nx = chkJ?.data?.cursor?.next
+          if (nx == null || nx === next || chkJ?.data?.cursor?.is_end) break
+          next = nx
+          await new Promise(s => setTimeout(s, 400))
         }
+        if (oldest && postedAt >= oldest) covered = true
       } catch {}
-      if (i < 2) await new Promise(s => setTimeout(s, 3000))
+      if (hitState === 0) break
     }
     j._verifiedState = hitState
     if (!gotListing) j._verifyBlocked = true
-    else if (hitState !== 0) j._fakeSuccess = true
+    else if (hitState !== 0) {
+      // 只有扫描窗口覆盖到发布时间，"没找到"才等价于没公开
+      if (covered) j._fakeSuccess = true
+      else j._verifyInconclusive = true
+    }
   }
   return j
 }

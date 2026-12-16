@@ -12,6 +12,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
+import { getWebTicket } from '../lib/web-ticket.mjs'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { config } from '../lib/config.mjs'
@@ -173,6 +174,14 @@ try {
           buvid_fp: acc.buvid_fp || '',
           b_lsid: acc.b_lsid || '',
           biliJct: acc.bili_jct || acc.biliJct || '',
+          dede_user_id: acc.dede_user_id || acc.DedeUserID || '',
+          mid: acc.mid || '',
+          _uuid: acc._uuid || acc.uuid || '',
+          // 浏览器指纹对齐：账号可配 userAgent / secChUa，缺省回退默认值
+          userAgent: acc.userAgent || '',
+          secChUa: acc.secChUa || '',
+          secChUaMobile: acc.secChUaMobile || '?0',
+          secChUaPlatform: acc.secChUaPlatform || '"Windows"',
         }
       }
     }
@@ -195,25 +204,36 @@ const cookieHeaderParts = [
   `SESSDATA=${cred.sessdata}`,
   `bili_jct=${cred.bili_jct}`,
   `buvid3=${cred.buvid3 || ''}`,
+  // 浏览器一定同时带 SESSDATA 和 DedeUserID，只有会话没有 uid 是明显的非浏览器特征
+  (cred.dede_user_id || cred.mid) ? `DedeUserID=${cred.dede_user_id || cred.mid}` : '',
   cred.buvid4 ? `buvid4=${cred.buvid4}` : '',
   cred.buvid_fp ? `buvid_fp=${cred.buvid_fp}` : '',
   cred.b_lsid ? `b_lsid=${cred.b_lsid}` : '',
+  // _uuid 是 B站 设备指纹的一部分，浏览器必带；缺失是明显的非浏览器特征
+  cred._uuid ? `_uuid=${cred._uuid}` : '',
 ].filter(Boolean)
 const cookieHeader = cookieHeaderParts.join('; ')
-const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+const DEFAULT_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+const UA = (cred.userAgent && String(cred.userAgent).trim()) || DEFAULT_UA
 const referer = refererArg !== '' ? refererArg : `https://www.bilibili.com/video/${bvid}/`
+
+// P0：补 bili_ticket（浏览器写操作必带；缺失是明显的非浏览器特征）
+const biliTicket = await getWebTicket(cookieHeader, UA)
+const cookieHeaderFull = biliTicket ? `${cookieHeader}; bili_ticket=${biliTicket}` : cookieHeader
+if (biliTicket) console.log(`  bili_ticket: 已生成（${biliTicket.length} 字符）`)
+else console.log('  bili_ticket: 生成失败，按原 Cookie 继续')
 
 const BROWSER_HEADERS = {
   'user-agent': UA,
   referer,
   origin: 'https://www.bilibili.com',
   'content-type': 'application/x-www-form-urlencoded',
-  cookie: cookieHeader,
+  cookie: cookieHeaderFull,
   accept: 'application/json, text/plain, */*',
   'accept-language': 'zh-CN,zh;q=0.9,en;q=0.8',
-  'sec-ch-ua': '"Not_A Brand";v="8", "Chromium";v="131", "Google Chrome";v="131"',
-  'sec-ch-ua-mobile': '?0',
-  'sec-ch-ua-platform': '"Windows"',
+  'sec-ch-ua': (cred.secChUa && String(cred.secChUa).trim()) || '"Not_A Brand";v="8", "Chromium";v="131", "Google Chrome";v="131"',
+  'sec-ch-ua-mobile': (cred.secChUaMobile && String(cred.secChUaMobile).trim()) || '?0',
+  'sec-ch-ua-platform': (cred.secChUaPlatform && String(cred.secChUaPlatform).trim()) || '"Windows"',
   'sec-fetch-dest': 'empty',
   'sec-fetch-mode': 'cors',
   'sec-fetch-site': 'same-site',
@@ -255,7 +275,7 @@ console.log(`  账号: ${nav.data.uname}   (mid ${nav.data.mid})`)
 console.log(`  手机绑定: ${nav.data.mobile_verified ? '是' : '否'}   硬币 ${nav.data.money}`)
 console.log('  ⚠️ 请确认这就是你的小号；若是主号，停手、换 cookie')
 
-const params = { type, oid: String(oid), message, plat: '1', csrf: String(cred.bili_jct) }
+const params = { type, oid: String(oid), message, plat: '1', csrf: String(cred.bili_jct), ordering: 'heat' }
 if (root) params.root = String(root)
 if (parent) params.parent = String(parent)
 if (picturesArg) {
@@ -274,7 +294,7 @@ console.log('\n=== 将要发出的请求 ===')
 console.log(`  POST  ${url}`)
 console.log('  content-type: application/x-www-form-urlencoded')
 console.log('  headers: UA(Chrome 131) + referer=' + referer)
-console.log('  cookie : SESSDATA=***; bili_jct=***; buvid3=***   (已脱敏)')
+console.log('  cookie : SESSDATA=***; bili_jct=***; buvid3=***; DedeUserID=***' + (biliTicket ? '; bili_ticket=***' : '') + '   (已脱敏)')
 console.log('  body   : ' + body.replace(encodeURIComponent(String(cred.bili_jct)), '***csrf***'))
 console.log(`  正文长度 ${message.length} 字符（上限 1000）；oid=${oid}；emoji/表情需转义符，本脚本只发纯文本`)
 
@@ -298,6 +318,22 @@ if (dry) {
 
 // 判重（--once-per-person）已在入口处检查，这里直接发
 console.log('\n[go] 发送中…')
+// P1：提交前预热（浏览器是先打开视频页、再拉评论区，最后才发评论）
+try {
+  if (bvid) {
+    await fetch(`https://www.bilibili.com/video/${bvid}/`, {
+      headers: { 'user-agent': UA, referer: 'https://www.bilibili.com/', cookie: cookieHeaderFull },
+    })
+  }
+  await fetch(`https://api.bilibili.com/x/v2/reply/main?type=1&oid=${oid}&mode=2&next=0&plat=1`, {
+    headers: { 'user-agent': UA, referer },
+  })
+  await new Promise(s => setTimeout(s, 400))
+  console.log('  预热：已访问视频页 + 拉取评论区')
+} catch (e) {
+  console.log(`  预热失败（不影响发送）：${String(e.message).slice(0, 60)}`)
+}
+const postedAt = Math.floor(Date.now() / 1000)
 const res = await fetch(url, {
   method: 'POST',
   headers: BROWSER_HEADERS,
@@ -313,62 +349,110 @@ if (out.code === 0) {
   let verifiedState = -1
   let verifyBlocked = false
   // 必须匿名查询：带发布者 Cookie 会看到"仅自己可见"的评论，无法识别影子拦截。
-  // mode=3 按时间排序，新发的公开评论必然在第一页。
+  // ⚠️ 2026-11-13 实测：reply/reply?root=<rpid> 对影子评论也返回 state=0，不可靠！
+  //   唯一可靠的方式是查 reply/main 公开列表——评论在列表里才是真公开。
+  //   新评论有 5-30s 延迟才进列表，所以要多次重试。
+  // mode=0 按时间排序，但新集刚上线时列表分页会乱，新评论可能落在第 2-4 页
+  // （2026-11-14 凡人第200集实测：评论在第 4 页，且 3 分钟后才出现）。
+  // 所以必须扫前 5 页，而不是只看第一页。
   // ⚠️ 列表被拦（HTML 反爬页 / code≠0）≠ 列表为空：前者是"验证不可达"，绝不能
   // 判成假成功，也不能当发送成功（exit 9 = 已发出但无法验证，不计熔断）。
   async function checkPublicOnce() {
-    const chkR = await fetch(`https://api.bilibili.com/x/v2/reply/main?type=1&oid=${oid}&mode=3&next=0&plat=1`, {
-      headers: { 'user-agent': UA, referer: `https://www.bilibili.com/video/${bvid || ''}/` },
-    })
-    const t = await chkR.text()
-    if (t.trimStart().startsWith('<')) throw new Error('reply-list-blocked(html-anti-crawl)')
-    const chkJ = JSON.parse(t)
-    if (chkJ?.code !== 0) throw new Error(`reply-list-error(code=${chkJ?.code})`)
-    return { list: chkJ?.data?.replies ?? [], total: chkJ?.data?.page?.count ?? 0 }
+    let scanned = 0
+    let oldest = null
+    let next = 0
+    // mode=2 才是"按最新排序"；mode=0/3 是热门，刚发的评论根本不在里面（2026-11-18 实测）
+    // 分页必须用上一页返回的 cursor.next，直接把页码当 next 会拿到错位/空页
+    for (let i = 0; i < 6; i++) {
+      const chkR = await fetch(`https://api.bilibili.com/x/v2/reply/main?type=1&oid=${oid}&mode=2&next=${next}&plat=1`, {
+        headers: { 'user-agent': UA, referer: `https://www.bilibili.com/video/${bvid || ''}/` },
+      })
+      const t = await chkR.text()
+      if (t.trimStart().startsWith('<')) throw new Error('reply-list-blocked(html-anti-crawl)')
+      const chkJ = JSON.parse(t)
+      if (chkJ?.code !== 0) throw new Error(`reply-list-error(code=${chkJ?.code})`)
+      const list = chkJ?.data?.replies ?? []
+      if (!list.length) break
+      scanned += list.length
+      for (const r of list) {
+        const c = Number(r.ctime)
+        if (c && (oldest === null || c < oldest)) oldest = c
+      }
+      const hit = list.find(r => String(r.rpid) === String(rpid))
+      if (hit) return { hit, scanned, oldest }
+      const nx = chkJ?.data?.cursor?.next
+      if (nx == null || nx === next || chkJ?.data?.cursor?.is_end) break
+      next = nx
+      await new Promise(s => setTimeout(s, 500))
+    }
+    return { hit: null, scanned, oldest }
+  }
+  // 子评论（回复别人）不会出现在顶层列表，必须查子楼（2026-11-10：回复主人被误判 exit 7）
+  const isChildReply = !!(root && parent)
+  async function checkChildOnce() {
+    const base = `https://api.bilibili.com/x/v2/reply/detail?type=1&oid=${oid}&root=${root}`
+    const get = async (pn) => {
+      const r = await fetch(`${base}&pn=${pn}&ps=20`, {
+        headers: { 'user-agent': UA, referer: `https://www.bilibili.com/video/${bvid || ''}/` },
+      })
+      const t = await r.text()
+      if (t.trimStart().startsWith('<')) throw new Error('reply-detail-blocked(html-anti-crawl)')
+      const j = JSON.parse(t)
+      if (j?.code !== 0) throw new Error(`reply-detail-error(code=${j.code})`)
+      return j.data
+    }
+    const first = await get(1)
+    const count = Number(first?.page?.count ?? (first?.root?.replies?.length ?? 0))
+    const lastPn = Math.max(1, Math.ceil(count / 20))
+    const data = lastPn === 1 ? first : await get(lastPn)   // 新回复在最后一页
+    const kids = data?.root?.replies ?? []
+    return { hit: kids.find(x => String(x.rpid) === String(rpid)), count }
   }
   try {
-    for (let attempt = 0; attempt < 2; attempt++) {
+    // 新集刚上线时评论进列表更慢（实测 3 分钟），把窗口拉到约 3 分钟
+    const WAITS = [10, 20, 30, 45, 60]
+    const MAX_ATTEMPTS = WAITS.length + 1
+    for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
       if (attempt > 0) {
-        console.log(`  → 评论写入延迟，等 3s 重试...`)
-        await new Promise(s => setTimeout(s, 3000))
+        const wait = WAITS[attempt - 1]
+        console.log(`  → 评论写入延迟，等 ${wait}s 重试...`)
+        await new Promise(s => setTimeout(s, wait * 1000))
       }
-      const { list: pubList, total } = await checkPublicOnce()
-      const hit = pubList.find(r => String(r.rpid) === String(rpid))
-      if (hit) {
-        verifiedState = Number(hit.state)
-        console.log(`  [state-check] 找到 rpid=${rpid} state=${verifiedState} (第${attempt + 1}次)`)
-        if (verifiedState === 0) {
-          console.log(`  ★ 验证通过：评论真·公开 ✓`)
-        } else {
+      // 子评论走子楼查询；顶层评论只查公开列表（reply/reply 对影子评论也返回 state=0，不可靠）
+      if (isChildReply) {
+        const r0 = await checkChildOnce()
+        if (r0.hit) {
+          verifiedState = Number(r0.hit.state)
+          console.log(`  [state-check] 子楼找到 rpid=${rpid} state=${verifiedState} (第${attempt + 1}次)`)
+          if (verifiedState === 0) { console.log(`  ★ 验证通过：评论真·公开 ✓`); break }
           console.log(`  ⚠️ 风控预警：state=${verifiedState}（非公开）→ 假成功！`)
           process.exit(7)
         }
-        break
-      }
-      const fetched = pubList.length
-      console.log(`  [state-check] 未找到 rpid=${rpid} (共${total}条，拉了${fetched}条，第${attempt + 1}次)`)
-      if (fetched > 0 && fetched < total && attempt === 0) {
-        const p2Url = `https://api.bilibili.com/x/v2/reply/main?type=1&oid=${oid}&mode=3&next=1&plat=1`
-        const p2R = await fetch(p2Url, {
-          headers: { 'user-agent': UA, referer: `https://www.bilibili.com/video/${bvid || ''}/` },
-        })
-        const p2T = await p2R.text()
-        if (p2T.trimStart().startsWith('<')) throw new Error('reply-list-blocked(html-anti-crawl)')
-        const p2J = JSON.parse(p2T)
-        const p2Hit = (p2J?.data?.replies ?? []).find(r => String(r.rpid) === String(rpid))
-        if (p2Hit) {
-          verifiedState = Number(p2Hit.state)
-          console.log(`  → 第2页找到！state=${verifiedState}`)
-          if (verifiedState !== 0) {
-            console.log(`  ⚠️ 风控预警 → 假成功！`)
-            process.exit(7)
-          }
-          break
+        console.log(`  [state-check] 子楼未找到 rpid=${rpid} (第${attempt + 1}次)`)
+        if (attempt === MAX_ATTEMPTS - 1) {
+          console.log(`  → 多次都没找到，判定风控假成功 state=${verifiedState}，exit(7)`)
+          process.exit(7)
         }
+        continue
       }
-      if (attempt === 1) {
-        console.log(`  → 两次都没找到（列表可达），判定风控假成功 state=${verifiedState}，exit(7)`)
+      // 顶层评论：只查公开列表（唯一可靠的公开性判断）
+      const r0 = await checkPublicOnce()
+      if (r0.hit) {
+        verifiedState = Number(r0.hit.state)
+        console.log(`  [state-check] 列表找到 rpid=${rpid} state=${verifiedState} (第${attempt + 1}次)`)
+        if (verifiedState === 0) { console.log(`  ★ 验证通过：评论真·公开 ✓`); break }
+        console.log(`  ⚠️ 风控预警 → 假成功！`)
         process.exit(7)
+      }
+      console.log(`  [state-check] 最新列表未找到 rpid=${rpid} (扫描${r0.scanned}条, 第${attempt + 1}次)`)
+      if (attempt === MAX_ATTEMPTS - 1) {
+        // 只有"扫描窗口已经覆盖到发布时间"时，找不到才等价于没公开
+        if (r0.oldest && postedAt >= r0.oldest) {
+          console.log(`  → 已覆盖到发布时间（最早 ${new Date(r0.oldest * 1000).toLocaleString('zh-CN')}），判定风控假成功，exit(7)`)
+          process.exit(7)
+        }
+        console.log(`  → 扫描 ${r0.scanned} 条${r0.oldest ? `，最早只到 ${new Date(r0.oldest * 1000).toLocaleString('zh-CN')}` : ''}，未覆盖发布时间，无法判定，exit(9)`)
+        process.exit(9)
       }
     }
   } catch (e) {

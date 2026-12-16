@@ -26,9 +26,36 @@ export function parseSeasonId(url) {
   return null
 }
 
-function isNon正片(ep) {
-  const hay = ((ep.title || '') + ' ' + (ep.index_title || '')).toLowerCase()
+// ⚠️ 预告的 title/index_title 常常是干净的（如 title="199"、index_title=""），
+// 只有 show_title / badge 才带"预告"字样（如 show_title="慕兰之战第23集预告"、
+// badge="预告"）。只看前两个字段会把预告当正片，评论就发到了预告页上（2026-11-07 踩过）。
+export function isNon正片(ep) {
+  const hay = (
+    (ep.title || '') + ' ' +
+    (ep.index_title || '') + ' ' +
+    (ep.show_title || '') + ' ' +
+    (ep.badge || '')
+  ).toLowerCase()
   return SKIP_TOKENS.some(t => hay.includes(t))
+}
+
+// 给定 BV，判断它是不是番剧里的预告/花絮（用于"直接给了视频链接"的任务）。
+// 不是番剧视频（没有 redirect_url → /ep\d+）返回 null，交给调用方照常发。
+export async function lookupEpisodeByBvid(bvid) {
+  const view = await fetchBiliJson(`https://api.bilibili.com/x/web-interface/view?bvid=${bvid}`)
+  const redirect = String(view?.data?.redirect_url || '')
+  const epId = (redirect.match(/\/ep(\d+)/) || [])[1]
+  if (!epId) return null
+
+  const info = await fetchBiliJson(`https://api.bilibili.com/pgc/view/web/season?ep_id=${epId}`)
+  if (info?.code !== 0) return null
+  const result = info?.result || {}
+  const all = [
+    ...(result.episodes || []),
+    ...(result.section || []).flatMap(s => s?.episodes || []),
+  ]
+  const ep = all.find(e => String(e.id) === String(epId))
+  return ep ? { ...ep, ep_id: epId, season_title: result.title || '' } : null
 }
 
 export async function resolveBangumi(rawUrl) {
@@ -56,7 +83,13 @@ export async function resolveBangumi(rawUrl) {
     .sort((a, b) => (b.pub_time || 0) - (a.pub_time || 0))
 
   const latest = 正片[0]
-  if (!latest) return { ok: false, error: '这个番剧里找不到已上线的正片（可能还没开播）' }
+  if (!latest) {
+    const previewCount = allEps.filter(e => (e.pub_time || 0) > 0 && isNon正片(e)).length
+    if (previewCount > 0) {
+      return { ok: false, reason: 'preview-only', error: `目前只有预告/花絮（${previewCount} 条），没有已上线的正片 → 不评论` }
+    }
+    return { ok: false, reason: 'no-episode', error: '这个番剧里找不到已上线的正片（可能还没开播）' }
+  }
 
   const videoUrl = latest.bvid
     ? `https://www.bilibili.com/video/${latest.bvid}`

@@ -4,7 +4,7 @@
 // 欺骗（作者视角 state=0，全世界看不到）。whale-log 里 2026-10-28 以来一批
 // success=true 的记录是假的，UI 日记面板的绿色"✓公开可见"徽章跟着错。
 //
-// 本脚本用**唯一可信判据**（匿名查 /x/v2/reply/main?mode=3，时间排序，翻页翻到
+// 本脚本用**唯一可信判据**（匿名查 /x/v2/reply/main?mode=0，按时间排序，翻页翻到
 // 覆盖发评时刻为止）逐条重查，dry 模式只打印判定，--go 才回写：
 //   - 查不到 → success=false, fakeSuccess=true, 附 recheck 标记（UI 显示"假成功"）
 //   - 查得到 → 保留原判，附 recheck.visible=true
@@ -55,7 +55,7 @@ async function resolveAid(bvid) {
 async function collectReplies(aid, postedTs) {
   const msgs = []
   for (let next = 0; next < 8; next++) {
-    const j = await getJson(`https://api.bilibili.com/x/v2/reply/main?type=1&oid=${aid}&mode=3&next=${next}&plat=1`)
+    const j = await getJson(`https://api.bilibili.com/x/v2/reply/main?type=1&oid=${aid}&mode=0&next=${next}&plat=1`)
     if (!j || j?.code !== 0) return { msgs, covered: false }
     const list = j?.data?.replies ?? []
     for (const r of list) msgs.push({ text: r.content?.message ?? '', mid: r.mid, ctime: r.ctime, rpid: r.rpid })

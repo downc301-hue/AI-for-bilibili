@@ -173,7 +173,8 @@ async function saveAccount(){
     if(parsed.buvid4)merged.buvid4=parsed.buvid4;
     if(parsed.b_lsid)merged.b_lsid=parsed.b_lsid;
     if(parsed.buvid_fp)merged.buvid_fp=parsed.buvid_fp;
-    if(parsed.DedeUserID)merged.mid=parseInt(parsed.DedeUserID);
+    if(parsed._uuid)merged._uuid=parsed._uuid;
+    if(parsed.DedeUserID){merged.mid=parseInt(parsed.DedeUserID);merged.dede_user_id=parsed.DedeUserID;}
   }
 
   var resp=await fetch('/api/accounts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:_accountFormEditingId?'update':'add',account:merged})}).then(function(r){return r.json()});

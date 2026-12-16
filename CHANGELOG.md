@@ -1,5 +1,39 @@
 # CHANGELOG
 
+## v0.10.0 — 2026-12-16
+
+### 评论改走浏览器传输层 + 专栏（图文）四件套（重点）
+
+v0.9.7 之后又攒了一批实战结论：API 发评被影子拦截，瓶颈在**请求路径**——同一条评论换到真实浏览器里点「发布」就能公开。这一版把评论彻底切到浏览器传输层，并补上专栏的点赞/收藏/转发/评论。
+
+**浏览器传输层（tools/lib/bsk-comment.mjs，新增）**
+- 用本机 bsk CLI 驱动登录小号的 Edge：open → snapshot 定位评论框 → 真实鼠标 click → fill → click 发布 → 读 rpid → 匿名核验，全程无人工
+- 发评前修页面可见性：只 `SetForegroundWindow` 不够（Chromium 仍判 `visibilityState=hidden`，评论区懒加载不触发），改为前置窗口 + 向标题栏注入真实鼠标点击 + `tab select` 复检，实测评论框稳定出现
+- bsk daemon pid 陈旧自愈：遇到 `daemon.json pid X does not match IPC daemon pid Y` 按报错回写 pid 再重试，解决反复误判「浏览器离线」（exit 12）
+- 评论超时按视频时长自适应：1.25x 全片观看 + 收尾开销，下限 420s、软上限 20min，取代固定 330s（此前 620s/504s 的长视频评论全被 SIGKILL）
+- 发评过程写日记：点击发布前先落「发评意图 · 待验证」，结束后写结果行（rpid / 核验结论），面板和日记里能直接看到走到哪一步
+- 匿名核验支持专栏：走 `/x/v2/reply?type=12&oid=cv&sort=2` 老分页接口
+
+**专栏（图文）支持**
+- 评论：read/cv 页与视频页同用 `bili-comments` 组件，复用浏览器传输层（replyType=12）
+- 点赞 `like-article.mjs`、收藏 `fav-article.mjs`（`/x/article/favorites/add`；`resource/deal?type=12` 会 code 0 + success_num 0 静默失败）、转发 `repost-article.mjs`
+- 转发走 `x/dynamic/feed/create/dyn` + `scene=4` + `web_repost_src.dyn_id_str`：旧接口 `dynamic_repost/v1/dynamic_repost/repost` 已下线（返回 HTML 404）
+- 主人作品自检 `runOwnerSelfCheck` 同时拉 `type=video` 和 `type=article` 两条动态流；新专栏按「3 天内发布、单轮最多 3 篇」补 点赞→收藏→转发→评论，专栏评论只在浏览器通道发（不再拿空 bvid 走视频任务），评论节流改为最多短暂等待 3 分钟而不是直接丢弃
+
+**素材库（新增）**
+- 角色二创素材库：Web UI 新增「素材」Tab，支持批量上传 / 文件夹上传 / 服务器目录递归导入、按角色筛选、批量改角色
+- 评论命中角色名/别名时自动匹配对应角色图片配图（仅顶层评论可带图），素材与使用记录在 `tools/lib/materials.mjs`
+
+**定时任务可靠性**
+- 任务体检简报：每天 09:00 生成（账号 Cookie 是否有效 / 最近任务成败 / 下次触发时间），Web UI 任务 Tab 可查看与手动刷新
+- 任务触发前 60 分钟做 Cookie 预检，失效提前告警，不必等到点才被跳过
+- 任务运行锁：任务执行期间 `follow-await` 冻结节奏评论，避免 activeId 串号
+- 任务结果写 whale-log，面板日记可直接追溯；评论 rpid 落盘（exit 9 也落），方便事后回查是否公开
+- 主人 @ 回复熔断独立于主动节奏评论：连续 3 次 exit 7 才停 48h，单次被吞不牵连主动评论
+- 凭据导入补齐 DedeUserID / `_uuid` 等浏览器指纹字段，发请求更像真实浏览器
+
+---
+
 ## v0.9.7 — 2026-11-01
 
 ### 评论影子拦截实锤 + 验证链路匿名化（重点）

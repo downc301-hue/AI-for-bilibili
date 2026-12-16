@@ -122,19 +122,26 @@ Web UI 显示彩色徽章：
 - 豆包大模型生成两本日记：**日常流水账 + 深度思考总结**
 - 跨天记忆：保留最近 N 天的评论上下文
 
-### 6. 🔗 主账号新作品自动三连
+### 6. 🔗 主账号新作品自动三连（v0.10.0 起含专栏四件套）
 
-检测到主账号自己发的新视频（硬校验 `up_mid === OWNER_MID`），小号自动：
+检测到主账号自己发的新视频 / 新专栏（硬校验 `up_mid === OWNER_MID`），小号自动：
 
 - ✅ 点赞（免费）
 - ✅ 收藏（免费）
 - ✅ 转发到动态（免费，给主账号带流量）
+- ✅ 评论（v0.10.0 起，走浏览器传输层，专栏同样支持）
+
+专栏按「3 天内发布、单轮最多 3 篇」补互动，避免把历史几十篇一次性刷完。
+
+### 7. 🧛 浏览器传输层发评（v0.10.0+）
+
+API 发评被影子拦截后，评论改由本机 bsk CLI 驱动真实 Edge 完成：打开页面 → 定位评论框 → 真实鼠标点击 → 填入 → 点「发布」→ 读 rpid → 匿名核验。全自动，无需人工激活窗口；窗口被最小化导致页面 hidden 时会先修可见性再发。详见 [bsk-comment.mjs](tools/lib/bsk-comment.mjs)。
 
 ---
 
 ## 🖥️ Web UI 使用指南
 
-启动 `node src/web.mjs` → 浏览器打开 `http://localhost:3000`，侧栏 **9 个 Tab** + 顶部工具栏。
+启动 `node src/web.mjs` → 浏览器打开 `http://localhost:3000`，侧栏 **10 个 Tab** + 顶部工具栏。
 
 ### 🚀 第一次使用？按这个顺序来
 
@@ -196,9 +203,11 @@ Web UI 显示彩色徽章：
 
 守护进程跑着的定时任务清单：
 - 每日投币（自动，天天必跑）
-- 每日三连（主账号新视频自动触发）
+- 每日三连（主账号新视频 / 新专栏自动触发，v0.10.0 起含专栏四件套）
 - 日记生成（默认 22:00）
 - 评论守望（每 300 秒扫关注列表）
+
+顶部「任务体检简报」卡片：每天 09:00 自动生成，显示账号 Cookie 是否有效、最近一次任务成败、下一次触发时间，也可点「刷新」随时体检。
 
 点「编辑」可修改时间和开关（见任务编辑图 10）。
 
@@ -235,13 +244,21 @@ Web UI 基础参数：
 - 批量关注同步
 - 触发日记生成
 
-### 🔝 ⑨ 顶部轨迹查看
+### 🧩 ⑨ 素材 Tab（角色二创配图，v0.10.0 新增）
+
+评论命中角色名 / 别名时自动配图用的素材库：
+
+- **导入**：批量选图 / 上传整个文件夹（按子文件夹名定角色）/ 填服务器目录递归导入
+- **管理**：按角色筛选、搜索名称与标签、批量改角色、删除
+- **命中规则**：仅顶层评论可带图，评论文案命中角色名或别名时自动挑一张配图
+
+### 🔝 ⑩ 顶部轨迹查看
 
 ![轨迹](web-ui/09.png)
 
 顶部导航栏显示守护进程的**运行轨迹**：最后一次操作、最近状态、是否掉线。
 
-### ✏️ ⑩ 任务编辑弹窗
+### ✏️ ⑪ 任务编辑弹窗
 
 ![任务编辑](web-ui/10.png)
 
@@ -258,8 +275,11 @@ Web UI 基础参数：
 | `dm.mjs` | `POST x/msg/web/send` | 发私信 |
 | `dynamic.mjs` | `POST x/dynamic/web/create` | 发动态 |
 | `like-archive.mjs` | `POST x/web-interface/archive/like` | 视频点赞 |
-| `fav.mjs` | `POST x/v3/fav/resource/deal` | 收藏 |
-| `share.mjs` | `POST x/web-interface/share/add` | 转发到动态 |
+| `like-article.mjs` | `POST x/article/like` | 专栏点赞 |
+| `fav.mjs` | `POST x/v3/fav/resource/deal` | 视频收藏 |
+| `fav-article.mjs` | `POST x/article/favorites/add` | 专栏收藏（v0.10.0 新增） |
+| `share.mjs` | `POST x/web-interface/share/add` | 视频转发到动态 |
+| `repost-article.mjs` | `POST x/dynamic/feed/create/dyn`（scene=4） | 专栏转发（v0.10.0 新增） |
 | `coin.mjs` | `POST x/web-interface/web/coin` | 投币 |
 | `follow-sync.mjs` | `POST x/relation/followings/batch` | 批量关注 |
 | `reply-draft.mjs` | — | 待审回复（发前审核模式） |
@@ -389,10 +409,14 @@ AI-for-bilibili/
 │   ├── config.mjs                # 配置加载（自动找 ~/.doubao-bot）
 │   ├── memory.mjs                # 日记/记忆管理
 │   ├── run-task-direct.mjs       # 单次任务执行（带 state-check 格式输出）
+│   ├── task-brief.mjs            # 任务体检简报（Cookie/成败/下次触发）
 │   └── run-task.mjs              # 通用任务运行器
 ├── tools/
 │   ├── commands/                 # 20+ 独立命令行工具
 │   ├── lib/                      # 公共库（creds/config/quota/at-reply）
+│   │   ├── bsk-comment.mjs       # 浏览器传输层发评（bsk 驱动 Edge）
+│   │   ├── watch.mjs             # 模拟观看 / 逛收藏 / 搜二创
+│   │   └── materials.mjs         # 角色二创素材库
 │   ├── verify/                   # 验证工具（session/comment-exists）
 │   ├── diagnostics/              # 诊断工具
 │   ├── templates/                # 配置模板
@@ -404,7 +428,7 @@ AI-for-bilibili/
 ├── font/                         # 图标字体
 ├── ecosystem.config.cjs          # PM2 配置（cwd 用 __dirname 自动适配）
 ├── .gitignore                    # 已排除凭据/运行时数据/node_modules
-├── package.json                  # 版本号（v0.9.7）
+├── package.json                  # 版本号（v0.10.0）
 ├── LICENSE                       # MIT
 └── README.md
 ```
@@ -500,6 +524,21 @@ src/follow-await.mjs
 | 删品牌 | 删 `logo/` PNG + 删 `app.brand.js` 里的那行 | 刷新浏览器 |
 
 ---
+
+## 📚 v0.10.0 更新日志
+
+| 改动 | 文件 | 说明 |
+|------|------|------|
+| 🧛 浏览器传输层发评 | bsk-comment.mjs / follow-await.mjs / run-task-direct.mjs | bsk 驱动真实 Edge 点发评，绕开 API 影子拦截；全程无人工 |
+| 🪟 页面可见性修复 | bsk-comment.mjs | 仅前置窗口无效，改为注入真实鼠标点击标题栏 + tab select，评论区才会加载 |
+| 🧩 专栏四件套 | like-article / fav-article / repost-article / commentArticle | 点赞·收藏·转发·评论；收藏用 `/x/article/favorites/add`，转发用 `create/dyn` + `scene=4` |
+| 🔗 主人新专栏自动互动 | follow-await.mjs | 自检同时拉 `type=article`，3 天内新专栏补 点赞→收藏→转发→评论，单轮最多 3 篇 |
+| ⏱️ 评论超时自适应 | follow-await.mjs / bsk-comment.mjs | 按视频时长算观看+收尾预算（下限 420s），不再固定 330s 掐死长视频 |
+| 🩺 daemon pid 自愈 | bsk-comment.mjs | pid 陈旧导致误判浏览器离线时自动回写并重试 |
+| 🗂️ 素材库 | materials.mjs / app.materials.js / web.mjs | 角色二创配图库：批量/文件夹/服务器目录导入，命中角色名自动配图 |
+| 📋 任务体检简报 | task-brief.mjs / web.mjs / 前端 | 每天 09:00 检查 Cookie 与任务成败，任务 Tab 可查看刷新 |
+| 🔒 任务预检 + 运行锁 | scheduler.mjs | 触发前 60 分钟校验 Cookie；任务期间冻结节奏评论防串号 |
+| 🧾 rpid 落盘 | scheduler.mjs / run-task-direct.mjs | exit 9 也落 rpid，事后可回查评论是否公开 |
 
 ## 📚 v0.9.7 更新日志
 

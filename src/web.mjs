@@ -6,7 +6,11 @@ import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { getTasks, setTasks, getState, markDone, markFail, startScheduler, startFollowWatcher, stopFollowWatcher, getFollowStatus, getNextRun, runTask, switchToAccount, restoreDefaultAccount, getActiveAccount, cleanupAll, spawnFollowSync, getSyncStatus } from './scheduler.mjs'
 import { PATHS } from './config.mjs'
+import { buildTaskBrief, renderMarkdown } from './task-brief.mjs'
 import { parseSeasonId, resolveBangumi } from '../tools/commands/bangumi.mjs'
+import { startCookieHeartbeat, stopCookieHeartbeat, fetchWithBiliCookies, heartbeat, getCookieStatus } from './cookie-keeper.mjs'
+import { auditCookieWrite } from './cookie-audit.mjs'
+import { loadIndex, addFromBuffer, importDirectory, updateMaterial, removeMaterial, materialStats, materialPath } from '../tools/lib/materials.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
@@ -621,6 +625,7 @@ async function api(req, res, pathname) {
   if (pathname === '/creds' && req.method === 'POST') {
     const body = await parseBody(req)
     const creds = getJson('credentials.json')
+    const credsBefore = JSON.parse(JSON.stringify(creds))
     let syncToAccounts = false
     const patch = {}
     if (body.doubaoApiKey) creds.doubaoApiKey = body.doubaoApiKey
@@ -641,15 +646,18 @@ async function api(req, res, pathname) {
       if (nfp) { creds.buvid_fp = nfp; patch.buvid_fp = nfp; syncToAccounts = true }
     }
     setJson('credentials.json', creds)
+    auditCookieWrite('api/creds', { credsBefore, credsAfter: creds })
     if (syncToAccounts) {
       try {
         const a = getJson('accounts.json')
+        const accountsBefore = JSON.parse(JSON.stringify(a))
         const activeId = a.activeId || a.defaultId
         if (activeId) {
           const idx = (a.accounts || []).findIndex(x => x.id === activeId)
           if (idx >= 0) {
             a.accounts[idx] = { ...a.accounts[idx], ...patch }
             fs.writeFileSync(path.join(PATHS.dataDir, 'accounts.json'), JSON.stringify(a, null, 2) + '\n')
+            auditCookieWrite('api/creds', { accountsBefore, accountsAfter: a, note: `active=${activeId}` })
           }
         }
       } catch {}
@@ -676,7 +684,7 @@ async function api(req, res, pathname) {
     const H = biliReqHeaders()
     if (!H) return send(res, 400, JSON.stringify({ error: '凭据缺失' }))
     try {
-      const r = await fetch('https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/all?type=video&page=1&timezone_offset=-480&platform=web', { headers: H })
+      const r = await fetchWithBiliCookies('https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/all?type=video&page=1&timezone_offset=-480&platform=web', { headers: H })
       const j = await r.json()
       if (j?.code !== 0) return send(res, 200, JSON.stringify({ error: `code=${j?.code} ${j?.message || ''}` }))
       const items = (j?.data?.items || []).slice(0, 15)
@@ -758,6 +766,12 @@ async function api(req, res, pathname) {
       templates: fwCfg.templates || [],
       running: fwRunning?.running === true,
     }))
+  }
+  if (pathname === '/api/task-brief' && req.method === 'GET') {
+    const brief = await buildTaskBrief()
+    const fmt = new URL(req.url, 'http://localhost').searchParams.get('format')
+    if (fmt === 'md') return send(res, 200, renderMarkdown(brief), 'text/markdown')
+    return send(res, 200, JSON.stringify(brief))
   }
   if (pathname === '/api/tasks' && req.method === 'GET') {
     const all = (() => {
@@ -936,7 +950,7 @@ async function api(req, res, pathname) {
       if (!h) {
         results.bili = { ok: false, message: 'Cookie缺失SESSDATA或bili_jct' }
       } else {
-        const r = await fetch('https://api.bilibili.com/x/web-interface/nav', { headers: h })
+        const r = await fetchWithBiliCookies('https://api.bilibili.com/x/web-interface/nav', { headers: h })
         const j = await r.json()
         if (j?.code === 0) results.bili = { ok: true, message: 'UID ' + j.data.mid + ' ' + j.data.uname }
         else results.bili = { ok: false, message: 'code=' + j?.code + ' ' + (j?.message || '') }
@@ -945,6 +959,97 @@ async function api(req, res, pathname) {
       results.bili = { ok: false, message: String(e.message) }
     }
     return send(res, 200, JSON.stringify(results))
+  }
+
+  if (pathname === '/api/cookie/status' && req.method === 'GET') {
+    return send(res, 200, JSON.stringify(getCookieStatus()))
+  }
+  if (pathname === '/api/cookie/heartbeat' && req.method === 'POST') {
+    const body = await parseBody(req)
+    const accountId = body.accountId || null
+    try {
+      const r = await heartbeat(accountId)
+      return send(res, 200, JSON.stringify(r))
+    } catch (e) {
+      return send(res, 200, JSON.stringify({ ok: false, error: String(e.message) }))
+    }
+  }
+
+  // ── 角色二创素材库 ───────────────────────────────────────
+  if (pathname === '/api/materials' && req.method === 'GET') {
+    try {
+      const items = loadIndex().map(it => ({ ...it, url: `/api/materials/img?key=${encodeURIComponent(it.file)}` }))
+      return send(res, 200, JSON.stringify({ ok: true, items, stats: materialStats() }))
+    } catch (e) {
+      return send(res, 500, JSON.stringify({ ok: false, error: String(e.message) }))
+    }
+  }
+  if (pathname === '/api/materials' && req.method === 'POST') {
+    let body
+    try { body = await parseBody(req) } catch (e) {
+      return send(res, 400, JSON.stringify({ ok: false, error: String(e.message) }))
+    }
+    try {
+      const action = body.action || ''
+      if (action === 'add') {
+        const name = String(body.fileName || body.name || 'image.png')
+        let b64 = String(body.data || '')
+        const m = b64.match(/^data:[^;]+;base64,(.*)$/s)
+        if (m) b64 = m[1]
+        const buf = Buffer.from(b64, 'base64')
+        if (!buf.length) return send(res, 400, JSON.stringify({ ok: false, error: '空图片数据' }))
+        if (buf.length > 10 * 1024 * 1024) return send(res, 413, JSON.stringify({ ok: false, error: '图片超过 10MB' }))
+        const r = addFromBuffer(buf, name, {
+          character: body.character,
+          aliases: body.aliases,
+          tags: body.tags,
+          note: body.note,
+          name: body.displayName,
+        })
+        return send(res, 200, JSON.stringify({ ok: true, item: r.item, duplicate: r.duplicate }))
+      }
+      if (action === 'import-dir') {
+        const dir = String(body.dir || '').trim()
+        if (!dir) return send(res, 400, JSON.stringify({ ok: false, error: '缺少目录路径' }))
+        const r = importDirectory(dir)
+        return send(res, 200, JSON.stringify({ ok: true, ...r }))
+      }
+      if (action === 'update') {
+        const it = updateMaterial(body.id, body.patch || {})
+        if (!it) return send(res, 404, JSON.stringify({ ok: false, error: '素材不存在' }))
+        return send(res, 200, JSON.stringify({ ok: true, item: it }))
+      }
+      if (action === 'bulk-update') {
+        const ids = Array.isArray(body.ids) ? body.ids : []
+        const patch = body.patch || {}
+        let updated = 0
+        for (const id of ids) { if (updateMaterial(id, patch)) updated++ }
+        return send(res, 200, JSON.stringify({ ok: true, updated }))
+      }
+      if (action === 'delete') {
+        const ok = removeMaterial(body.id)
+        return send(res, ok ? 200 : 404, JSON.stringify({ ok }))
+      }
+      return send(res, 400, JSON.stringify({ ok: false, error: '未知操作' }))
+    } catch (e) {
+      return send(res, 500, JSON.stringify({ ok: false, error: String(e.message) }))
+    }
+  }
+  if (pathname === '/api/materials/img' && req.method === 'GET') {
+    const key = new URL(req.url, 'http://x').searchParams.get('key') || ''
+    const MIME = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif', '.bmp': 'image/bmp' }
+    try {
+      const abs = materialPath({ file: key })
+      const data = fs.readFileSync(abs)
+      res.writeHead(200, {
+        'Content-Type': MIME[path.extname(abs).toLowerCase()] || 'application/octet-stream',
+        'Access-Control-Allow-Origin': '*',
+        'Cache-Control': 'private, max-age=86400',
+      })
+      return res.end(data)
+    } catch {
+      return send(res, 404, JSON.stringify({ error: 'not found' }))
+    }
   }
 
   if (pathname === '/api/accounts' && req.method === 'GET') {
@@ -974,6 +1079,7 @@ async function api(req, res, pathname) {
     const aFile = path.join(PATHS.dataDir, 'accounts.json')
     let data = { accounts: [], defaultId: null, activeId: null }
     try { data = JSON.parse(fs.readFileSync(aFile, 'utf8')) } catch {}
+    const accountsBefore = JSON.parse(JSON.stringify(data))
 
     if (body.action === 'add' || body.action === 'update') {
       const acc = body.account
@@ -991,6 +1097,7 @@ async function api(req, res, pathname) {
       data.defaultId = body.id
     }
     try { fs.writeFileSync(aFile, JSON.stringify(data, null, 2) + '\n') } catch (e) { return send(res, 500, JSON.stringify({ ok: false, error: e.message })) }
+    auditCookieWrite('api/accounts', { accountsBefore, accountsAfter: data, note: `action=${body.action}${body.id ? ' id=' + body.id : ''}` })
 
     const activeId = data.activeId || data.defaultId
     if (activeId) {
@@ -1374,12 +1481,12 @@ async function api(req, res, pathname) {
         'Cookie': botH.cookie,
       }
       try {
-        const r = await fetch('https://api.bilibili.com/x/web-interface/nav', { headers: Hnav })
+        const r = await fetchWithBiliCookies('https://api.bilibili.com/x/web-interface/nav', { headers: Hnav })
         const j = await r.json()
         if (j?.code === 0) selfNav = j.data
       } catch {}
       try {
-        const r = await fetch('https://api.bilibili.com/x/msgfeed/unread?build=0&mobi_app=web', { headers: Hnav })
+        const r = await fetchWithBiliCookies('https://api.bilibili.com/x/msgfeed/unread?build=0&mobi_app=web', { headers: Hnav })
         const j = await r.json()
         if (j?.code === 0) {
           atCount = j.data?.at ?? 0
@@ -1396,12 +1503,12 @@ async function api(req, res, pathname) {
         'Cookie': mainH.cookie,
       }
       try {
-        const r = await fetch('https://api.bilibili.com/x/web-interface/nav', { headers: HmainNav })
+        const r = await fetchWithBiliCookies('https://api.bilibili.com/x/web-interface/nav', { headers: HmainNav })
         const j = await r.json()
         if (j?.code === 0) ownerNav = j.data
       } catch {}
       try {
-        const r = await fetch('https://api.bilibili.com/x/msgfeed/unread?build=0&mobi_app=web', { headers: HmainNav })
+        const r = await fetchWithBiliCookies('https://api.bilibili.com/x/msgfeed/unread?build=0&mobi_app=web', { headers: HmainNav })
         const j = await r.json()
         if (j?.code === 0) {
           ownerAt = j.data?.at ?? 0
@@ -1594,6 +1701,21 @@ async function api(req, res, pathname) {
     if (processed.has(String(atId))) {
       return send(res, 400, JSON.stringify({ error: '已经回复过这条 @ 了，不再重复' }))
     }
+    // 主人 @ 回复：被动互动，熔断独立于主动节奏评论
+    // 主人 @ 连续 3 次真实被吞(exit 7)才停 48h，单次被吞不碰主动评论的冷却
+    // 2026-11-10 发现：主人 @ 也被账号级处罚覆盖（后 3 条 exit 7 真被吞，主人手动补发）
+    const guardFile = path.join(PATHS.dataDir, 'comment-guard.json')
+    let guardMap = {}
+    try { guardMap = JSON.parse(fs.readFileSync(guardFile, 'utf8')) } catch {}
+    const ac0 = getActiveAccountCreds()
+    const aid0 = ac0.accountId ? String(ac0.accountId) : 'default'
+    const g0 = guardMap[aid0]
+    const ownerFail = Number(g0?.ownerReplyFailAt || 0)
+    const ownerRemain = ownerFail ? (48 * 3600 * 1000 - (Date.now() - ownerFail)) : 0
+    const ownerConsecFail = Number(g0?.ownerReplyConsecFail || 0)
+    if (ownerConsecFail >= 3 && ownerRemain > 0) {
+      return send(res, 423, JSON.stringify({ error: `主人 @ 回复连续 ${ownerConsecFail} 次被吞，账号级处罚覆盖被动回复，剩余冷却约 ${(ownerRemain / 3600000).toFixed(1)} 小时（Cookie 刷新可能提前解除）` }))
+    }
     const cfg = getJson('config.json')
     const ownerMid = String(cfg.bili?.ownerMid || '')
     const myMid = String(cfg.bili?.selfMid || '')
@@ -1613,7 +1735,7 @@ async function api(req, res, pathname) {
         saveAtProcessed(String(atId))
         return send(res, 400, JSON.stringify({ error: '评论区已存在我的回复，跳过' }))
       }
-      const bvid = extractBv(atItem.item?.uri || '')
+      const bvid = await extractBv(atItem.item?.uri || '')
       if (!bvid) return send(res, 400, JSON.stringify({ error: '无法从 URI 解析 BV' }))
       const content = atItem.item?.source_content || ''
       const nickname = atItem.user?.nickname || cfg.bili?.ownerName || '主人'
@@ -1632,9 +1754,33 @@ async function api(req, res, pathname) {
       if (!ok && !fakeSuccess) {
         return send(res, 500, JSON.stringify({ error: `评论发送失败(code=${code}): ${err.trim() || out.trim()}` }))
       }
-      saveAtProcessed(String(atId))
       const ac = getActiveAccountCreds()
-      fs.appendFileSync(PATHS.whaleLogFile, JSON.stringify({ at: new Date().toISOString(), kind: 'comment', account: ac.accountId ? String(ac.accountId) : 'default', note: `回复主人 @：${content.slice(0, 60)} → ${replyText.slice(0, 80)}`, target: bvid, success: ok, fakeSuccess: fakeSuccess, verifiedState: verifiedState ? Number(verifiedState) : null, exitCode: code }) + '\n')
+      if (fakeSuccess) {
+        // 被吞不标记已处理（留待解封后重试）
+        // 主人 @ 熔断独立于主动节奏评论：连续 3 次 exit 7 才停 48h
+        const aid = ac.accountId ? String(ac.accountId) : 'default'
+        const prevConsec = Number((guardMap[aid]?.ownerReplyConsecFail) || 0)
+        const newConsec = prevConsec + 1
+        guardMap[aid] = {
+          ...(guardMap[aid] || {}),
+          ownerReplyFailAt: Date.now(),
+          ownerReplyConsecFail: newConsec,
+          // 注意：主人 @ 的 fakeSuccess 不主动刷新 block/lastFailAt——主动节奏评论有自己的闸门
+          note: `主人 @ 被吞 exit 7（连续第 ${newConsec} 次），账号级处罚覆盖被动回复`
+        }
+        try { fs.writeFileSync(guardFile, JSON.stringify(guardMap, null, 2) + '\n') } catch {}
+      } else {
+        saveAtProcessed(String(atId))
+        // 主人 @ 回复成功，重置连续失败计数
+        const aid = ac.accountId ? String(ac.accountId) : 'default'
+        const cur = guardMap[aid] || {}
+        if (cur.ownerReplyConsecFail > 0) {
+          guardMap[aid] = { ...cur, ownerReplyConsecFail: 0, ownerReplyFailAt: 0 }
+          try { fs.writeFileSync(guardFile, JSON.stringify(guardMap, null, 2) + '\n') } catch {}
+        }
+      }
+      const ownerRpid = (String(out).match(/rpid=(\d+)/) || [])[1] || null
+      fs.appendFileSync(PATHS.whaleLogFile, JSON.stringify({ at: new Date().toISOString(), kind: 'comment', account: ac.accountId ? String(ac.accountId) : 'default', note: `回复主人 @：${content.slice(0, 60)} → ${replyText.slice(0, 80)}`, target: String(bvid || ''), success: ok, fakeSuccess: fakeSuccess, verifiedState: verifiedState ? Number(verifiedState) : null, exitCode: code, rpid: ownerRpid }) + '\n')
       return send(res, 200, JSON.stringify({ ok: true, message: replyText, comment_result: out.trim().slice(0, 300) }))
     } catch (e) {
       return send(res, 500, JSON.stringify({ error: String(e.message) }))
@@ -1708,7 +1854,7 @@ async function biliSelf(res) {
   const H = biliReqHeaders()
   if (!H) return send(res, 401, JSON.stringify({ error: 'B 站 Cookie 未配置' }))
   try {
-    const r = await fetch('https://api.bilibili.com/x/web-interface/nav', { headers: H })
+    const r = await fetchWithBiliCookies('https://api.bilibili.com/x/web-interface/nav', { headers: H })
     const j = await r.json()
     if (j?.code !== 0) return send(res, 200, JSON.stringify({ error: `code=${j?.code} ${j?.message || ''}` }))
     const d = j.data
@@ -1730,12 +1876,12 @@ async function biliFollowings(res, pn, ps) {
   const H = biliReqHeaders()
   if (!H) return send(res, 401, JSON.stringify({ error: 'B 站 Cookie 未配置' }))
   try {
-    const myR = await fetch('https://api.bilibili.com/x/web-interface/nav', { headers: H })
+    const myR = await fetchWithBiliCookies('https://api.bilibili.com/x/web-interface/nav', { headers: H })
     const myJ = await myR.json()
     const myMid = myJ?.data?.mid
     if (!myMid) return send(res, 200, JSON.stringify({ error: `无法获取自身 UID` }))
 
-    const r = await fetch(`https://api.bilibili.com/x/relation/followings?vmid=${myMid}&pn=${pn}&ps=${ps}&order=desc`, { headers: H })
+    const r = await fetchWithBiliCookies(`https://api.bilibili.com/x/relation/followings?vmid=${myMid}&pn=${pn}&ps=${ps}&order=desc`, { headers: H })
     const j = await r.json()
     if (j?.code !== 0) return send(res, 200, JSON.stringify({ error: `code=${j?.code} ${j?.message || ''}` }))
     const list = (j?.data?.list || []).map(u => ({
@@ -1761,7 +1907,7 @@ async function biliUpInfo(res, mid) {
   const H = biliReqHeaders()
   if (!H) return send(res, 401, JSON.stringify({ error: 'B 站 Cookie 未配置' }))
   try {
-    const r = await fetch(`https://api.bilibili.com/x/space/wbi/acc/info?mid=${mid}`, { headers: H })
+    const r = await fetchWithBiliCookies(`https://api.bilibili.com/x/space/wbi/acc/info?mid=${mid}`, { headers: H })
     const j = await r.json()
     if (j?.code !== 0) return send(res, 200, JSON.stringify({ error: `code=${j?.code} ${j?.message || ''}` }))
     const d = j.data
@@ -1794,7 +1940,7 @@ async function biliModifyRelation(res, fid, act) {
   }
   const body = `fid=${fid}&act=${act}&re_src=11&csrf=${jct}`
   try {
-    const r = await fetch('https://api.bilibili.com/x/relation/modify', { method: 'POST', headers: H, body })
+    const r = await fetchWithBiliCookies('https://api.bilibili.com/x/relation/modify', { method: 'POST', headers: H, body })
     const j = await r.json()
     if (j?.code !== 0) return send(res, 200, JSON.stringify({ ok: false, error: `code=${j?.code} ${j?.message || ''}` }))
     return send(res, 200, JSON.stringify({ ok: true, action: act === 1 ? 'followed' : 'unfollowed', mid: fid }))
@@ -1977,6 +2123,7 @@ function spawnCommentTool(res, args) {
         bvCode: bvCode ? Number(bvCode) : null,
         bvMessage: bvMsg || null,
         quotaBlocked: quotaHit || false,
+        rpid: (buf.match(/rpid=(\d+)/) || [])[1] || null,
       }) + '\n')
     } catch {}
   })
@@ -1991,6 +2138,7 @@ const server = http.createServer((req, res) => {
 
 const shutdown = () => {
   console.log(`\n🛑 收到退出信号，正在清理...`)
+  stopCookieHeartbeat()
   cleanupAll()
   server.close(() => process.exit(0))
   setTimeout(() => process.exit(0), 3000)
@@ -2002,6 +2150,7 @@ server.listen(PORT, () => {
   console.log(`\n🌐 doubao-bot v${VERSION}  running at http://localhost:${PORT}`)
   console.log(`   Dashboard:   http://localhost:${PORT}/`)
   console.log(`   Port: ${PORT}  (set PORT env var to change)\n`)
+  startCookieHeartbeat()
   startScheduler()
   startFollowWatcher()
 })
