@@ -428,7 +428,7 @@ AI-for-bilibili/
 ├── font/                         # 图标字体
 ├── ecosystem.config.cjs          # PM2 配置（cwd 用 __dirname 自动适配）
 ├── .gitignore                    # 已排除凭据/运行时数据/node_modules
-├── package.json                  # 版本号（v0.10.0）
+├── package.json                  # 版本号（v0.10.1）
 ├── LICENSE                       # MIT
 └── README.md
 ```
@@ -524,6 +524,16 @@ src/follow-await.mjs
 | 删品牌 | 删 `logo/` PNG + 删 `app.brand.js` 里的那行 | 刷新浏览器 |
 
 ---
+
+## 📚 v0.10.1 更新日志
+
+| 改动 | 文件 | 说明 |
+|------|------|------|
+| 🪟 评论框找不到修复 | bsk-comment.mjs | 页面 hidden 时评论区不加载；改为标题匹配→最大窗口兜底选窗，激活后轮询 8s |
+| 🔄 tab select 后重新 sync | bsk-comment.mjs | 切标签会重置控制上下文，不 sync 就 evaluate 必报 context 失效 |
+| 🩹 页面中途变 hidden | bsk-comment.mjs | 找评论框的 8 次重试里自动重新拉回前台，被别的窗口遮挡也能自愈 |
+| 🧑‍🤝‍🧑 人工接管提示 | bsk-comment.mjs | 点击/填充/发布被人工挂起时日志明确提示，别再手动点那个窗口 |
+| 🕵️ 发评进度可见 | run-task-direct.mjs | 看完视频先记一条「看完 x/y s，开始找评论框」，长视频看不出"没动静"的问题 |
 
 ## 📚 v0.10.0 更新日志
 

@@ -278,23 +278,33 @@ public struct POINT { public int X,Y; }
 '@
 $want = $env:BSK_WIN_TITLE
 $script:found = [IntPtr]::Zero
+$script:title = ''
+$script:best = [IntPtr]::Zero
+$script:bestArea = 0
+$script:bestTitle = ''
 $cb = [N.W+EnumProc]{ param($h,$l)
   if([N.W]::IsWindowVisible($h)){
     $pp = [uint32]0
     [void][N.W]::GetWindowThreadProcessId($h,[ref]$pp)
     $pn = (Get-Process -Id $pp -ErrorAction SilentlyContinue).ProcessName
     if($pn -eq 'msedge'){
-      if(-not $want){ $script:found = $h; return $false }
       $sb = New-Object System.Text.StringBuilder 512
       [void][N.W]::GetWindowText($h,$sb,512)
-      if($sb.ToString().Contains($want)){ $script:found = $h; return $false }
+      $t = $sb.ToString()
+      $r0 = New-Object N.W+RECT
+      [void][N.W]::GetWindowRect($h,[ref]$r0)
+      $a = [int](($r0.R-$r0.L) * ($r0.B-$r0.T))
+      if($want -and $t.Contains($want) -and $script:found -eq [IntPtr]::Zero){ $script:found = $h; $script:title = $t }
+      if($a -gt $script:bestArea){ $script:best = $h; $script:bestArea = $a; $script:bestTitle = $t }
     }
   }
   return $true
 }
 [void][N.W]::EnumWindows($cb,[IntPtr]::Zero)
-if($script:found -eq [IntPtr]::Zero){ "NOTFOUND"; exit 1 }
-$h = $script:found
+# 标题对不上（Agent Window 标题还是上一页的）就退回"面积最大的 Edge 窗口"
+if($script:found -ne [IntPtr]::Zero){ $h = $script:found; $t = $script:title }
+elseif($script:best -ne [IntPtr]::Zero){ $h = $script:best; $t = $script:bestTitle }
+else { "NOTFOUND"; exit 1 }
 [N.W]::keybd_event(0x12,0,0,[IntPtr]::Zero)
 [N.W]::keybd_event(0x12,0,2,[IntPtr]::Zero)
 [void][N.W]::ShowWindow($h,9)
@@ -323,7 +333,7 @@ Start-Sleep -Milliseconds 400
 [void][N.W]::SetCursorPos($old.X,$old.Y)
 Start-Sleep -Milliseconds 500
 $fg2 = [N.W]::GetForegroundWindow()
-"hwnd=$h iconic=" + [N.W]::IsIconic($h) + " isForeground=" + ($fg2 -eq $h)
+"hwnd=$h title='" + $t + "' iconic=" + [N.W]::IsIconic($h) + " isForeground=" + ($fg2 -eq $h)
 `
 
 function focusEdgeWindow(titleSub) {
@@ -343,6 +353,11 @@ function focusEdgeWindow(titleSub) {
 export async function sendCommentViaBrowser({ bskPath, scope, bvid, aid, message, botMid, dryRun = false, watch = {}, onEvent = null, url: urlOverride = '', replyType = 1 }) {
   const lines = []
   const log = (s) => { lines.push(s) }
+  // bsk 的人工协作：有人在同一个标签页上操作时，Agent 的输入会被挂起（页面浮条显示「现在由你操作」）
+  const holdHint = (r) => {
+    const s = String((r && r.stderr) || '') + String((r && r.stdout) || '')
+    return /human|cooperat|borrow|hold|人工|协作|接手/i.test(s) ? ' · 人工正在操作该页（别动那个窗口，Agent 才能继续）' : ''
+  }
   // 过程事件（可选）：用来把「打开→观看→激活评论框→发布→取 rpid→核验」写进日记，便于事后看效果
   const emit = (stage, note, extra = {}) => { try { if (onEvent) onEvent({ stage, note, ...extra }) } catch {} }
   // 完整播放配置（默认 1.25x 静音、95%/ended 算看完、软上限 20min）；传 watch.enabled=false 跳过
@@ -367,27 +382,35 @@ export async function sendCommentViaBrowser({ bskPath, scope, bvid, aid, message
   log(`browser-open: ${url} (edge=${edgeId}, scope=${sc})`)
 
   // 页面必须是 visible，评论区才会懒加载；被遮挡/不在前台时 Chromium 会判 hidden
-  let vis = String(evalU(bskPath, sc, 'document.visibilityState').stdout || '').trim() || 'unknown'
+  const readVis = () => String(evalU(bskPath, sc, 'document.visibilityState').stdout || '').trim() || 'unknown'
+  const pageTitle = () => String(evalValue(bskPath, sc, 'JSON.stringify(document.title)') || '')
+  let vis = readVis()
   if (vis !== 'visible') {
-    const title = evalValue(bskPath, sc, 'JSON.stringify(document.title)') || ''
     log(`browser-visibility: ${vis} → 尝试激活 Edge 窗口`)
-    const fr = focusEdgeWindow(String(title).slice(0, 40))
+    const fr = focusEdgeWindow(pageTitle().slice(0, 40))
     log(`browser-focus: ${fr}`)
-    await sleep(1500)
-    vis = String(evalU(bskPath, sc, 'document.visibilityState').stdout || '').trim() || 'unknown'
-    log(`browser-visibility-after: ${vis}`)
+    // 激活后 Chromium 重算可见性有延迟（实测 1~3s），轮询 8 秒别急着下结论
+    for (let i = 0; i < 8 && vis !== 'visible'; i++) { await sleep(1000); vis = readVis() }
+    log(`browser-visibility-after-focus: ${vis}`)
     // 仍不可见：把本会话的标签页真正切到前台（bsk open 常把新标签开成后台页 → 页面 hidden）
     if (vis !== 'visible') {
-      const sync = parseJsonish(runBsk(bskPath, ['sync', '--scope', sc, '--json'], { timeoutMs: 20_000 }).stdout)
-      const tabId = sync?.observation?.tab_id
-      const sid = sync?.session_id
+      const sync0 = parseJsonish(runBsk(bskPath, ['sync', '--scope', sc, '--json'], { timeoutMs: 20_000 }).stdout)
+      const tabId = sync0?.observation?.tab_id
+      const sid = sync0?.session_id
       if (tabId) {
         const sel = runBsk(bskPath, ['tab', 'select', String(tabId), ...(sid ? ['--session', String(sid)] : [])], { timeoutMs: 15_000 })
         log(`browser-tab-select: ${(sel.stdout || sel.stderr || '').slice(0, 80).replace(/\s+/g, ' ')}`)
-        await sleep(1500)
-        vis = String(evalU(bskPath, sc, 'document.visibilityState').stdout || '').trim() || 'unknown'
+        // tab select 会重置控制上下文，必须重新 sync 再 evaluate
+        parseJsonish(runBsk(bskPath, ['sync', '--scope', sc, '--json'], { timeoutMs: 20_000 }).stdout)
+        for (let i = 0; i < 6 && vis !== 'visible'; i++) { await sleep(1000); vis = readVis() }
         log(`browser-visibility-after-tabselect: ${vis}`)
       }
+    }
+    // 兜底再激活一次（窗口被别的窗口完全盖住时，第一次点击可能被前台锁吃掉）
+    if (vis !== 'visible') {
+      log(`browser-focus-retry: ${focusEdgeWindow(pageTitle().slice(0, 40))}`)
+      for (let i = 0; i < 6 && vis !== 'visible'; i++) { await sleep(1000); vis = readVis() }
+      log(`browser-visibility-after-retry: ${vis}`)
     }
   }
   emit('visibility', vis)
@@ -411,14 +434,21 @@ export async function sendCommentViaBrowser({ bskPath, scope, bvid, aid, message
 
   // 定位评论输入框（可见窗口下评论区自然加载）
   let textboxRef = null
-  for (let i = 0; i < 6; i++) {
+  for (let i = 0; i < 8; i++) {
     textboxRef = findCommentTextboxRef(snapshotText(bskPath, sc))
     if (textboxRef) break
+    // 页面中途又变 hidden（窗口被遮挡/最小化）→ 评论区不会加载，重新拉回前台
+    const v2 = readVis()
+    if (v2 !== 'visible') {
+      log(`browser-visibility-drop: ${v2} → 重新激活窗口`)
+      log(`browser-focus2: ${focusEdgeWindow(pageTitle().slice(0, 40))}`)
+      await sleep(2500)
+    }
     evalU(bskPath, sc, `(()=>{const h=document.querySelector('bili-comments');if(h)h.scrollIntoView({block:'center'});return true})()`)
-    await sleep(3500)
+    await sleep(3000)
   }
   if (!textboxRef) {
-    log('browser-comment-box-not-found: 评论输入框未加载')
+    log(`browser-comment-box-not-found: 评论输入框未加载（vis=${readVis()}）`)
     return { code: 12, out: lines.join('\n'), rpid: '' }
   }
   log(`browser-textbox: ${textboxRef}`)
@@ -427,7 +457,7 @@ export async function sendCommentViaBrowser({ bskPath, scope, bvid, aid, message
   // 真实鼠标点评论框 → 激活编辑态（关键：bsk click 即可，无需人工）
   const ck = clickRef(bskPath, sc, textboxRef)
   if (ck.code !== 0) {
-    log(`browser-click-textbox-fail(code=${ck.code}): ${(ck.stderr || ck.stdout).slice(0, 120).replace(/\n/g, ' ')}`)
+    log(`browser-click-textbox-fail(code=${ck.code}): ${(ck.stderr || ck.stdout).slice(0, 120).replace(/\n/g, ' ')}${holdHint(ck)}`)
     return { code: 12, out: lines.join('\n'), rpid: '' }
   }
   emit('activate', '评论框已激活')
@@ -437,7 +467,7 @@ export async function sendCommentViaBrowser({ bskPath, scope, bvid, aid, message
   const fillTarget = findCommentTextboxRef(snapshotText(bskPath, sc)) || textboxRef
   const fl = fillRef(bskPath, sc, fillTarget, message)
   if (fl.code !== 0) {
-    log(`browser-fill-fail(code=${fl.code}): ${(fl.stderr || fl.stdout).slice(0, 120).replace(/\n/g, ' ')}`)
+    log(`browser-fill-fail(code=${fl.code}): ${(fl.stderr || fl.stdout).slice(0, 120).replace(/\n/g, ' ')}${holdHint(fl)}`)
     return { code: 12, out: lines.join('\n'), rpid: '' }
   }
   log('browser-fill: ok')
@@ -464,7 +494,7 @@ export async function sendCommentViaBrowser({ bskPath, scope, bvid, aid, message
   emit('intent', message)
   const cp = clickRef(bskPath, sc, pubRef)
   if (cp.code !== 0) {
-    log(`browser-click-publish-fail(code=${cp.code}): ${(cp.stderr || cp.stdout).slice(0, 120).replace(/\n/g, ' ')}`)
+    log(`browser-click-publish-fail(code=${cp.code}): ${(cp.stderr || cp.stdout).slice(0, 120).replace(/\n/g, ' ')}${holdHint(cp)}`)
     return { code: 12, out: lines.join('\n'), rpid: '' }
   }
   log(`browser-published: clicked ${pubRef} at ${new Date().toISOString()}`)

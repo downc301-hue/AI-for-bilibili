@@ -445,6 +445,15 @@ async function main() {
             exitCode: null,
           })
         }
+        // 观看结束先记一笔：长视频要看好几分钟，日记里能看出"还在跑"而不是没动静
+        if (ev.stage === 'watch') {
+          appendWhale({
+            kind: 'thought',
+            event: 'browser-comment-watch',
+            note: `浏览器发评：看完 ${ev.watchedSec || 0}/${ev.duration || 0}s，开始找评论框 → ${task._upName || ''}`.slice(0, 80),
+            target: bv,
+          })
+        }
       },
     })
     // 过程摘要进日记：看得见「看了多久 / 有没有点发布 / rpid / 核验结果」
