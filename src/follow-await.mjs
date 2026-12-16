@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process'
 import { PATHS } from './config.mjs'
 import { chat } from './doubao-client.mjs'
 import { searchVideos, browseFavorites, searchFanWorks } from '../tools/lib/watch.mjs'
-import { sendCommentViaBrowser } from '../tools/lib/bsk-comment.mjs'
+import { sendCommentViaBrowser, parseVerifiedState } from '../tools/lib/bsk-comment.mjs'
 
 process.on('unhandledRejection', (err) => { console.error('[ERR] unhandledRejection:', err?.message || err) })
 process.on('uncaughtException', (err) => { console.error('[ERR] uncaughtException:', err?.message || err) })
@@ -573,7 +573,7 @@ async function pacedComment(followItems) {
     }
   }
   const bvCode = (r.out.match(/code=(-?\d+)/) || [])[1] || ''
-  const verifiedState = (r.out.match(/\[state-check\] state=(-?\d+)/) || [])[1] || ''
+  const verifiedState = parseVerifiedState(r.out)
   // 落盘 rpid：影子评论事后无法用 reply/main 定位，只能拿 rpid 回查 reply/reply
   const rpid = (r.out.match(/rpid=(\d+)/) || [])[1] || ''
   writeWhaleLog({
@@ -581,7 +581,7 @@ async function pacedComment(followItems) {
     note: `节奏评论(${target.source}/${source}/${styleTag}) "${msg.slice(0, 30)}" → ${v.upName || ''}`.slice(0, 80),
     target: v.bvid, success: ok, fakeSuccess,
     skipped: r.exitCode === 12,
-    verifiedState: verifiedState ? Number(verifiedState) : null,
+    verifiedState,
     exitCode: r.exitCode,
     bvCode: bvCode ? Number(bvCode) : null,
     rpid: rpid || null,
@@ -792,7 +792,10 @@ async function commentArticle(video) {
     note: `专栏评论 "${String(msg).slice(0, 50)}" → ${video.upName || ''}`.slice(0, 80),
     target,
     success: ok,
+    fakeSuccess: r.code === 7,
+    verifiedState: parseVerifiedState(r.out),
     exitCode: r.code,
+    rpid: r.rpid || (String(r.out || '').match(/rpid=(\d+)/) || [])[1] || null,
   })
   if (ok) {
     console.log('   [OK] 专栏评论已发')
@@ -1305,6 +1308,19 @@ async function runOwnerSelfCheck() {
             console.log(`   [GUARD] 账号(${aid})连续3次失败触发熔断：今日停评`)
           }
         }
+        const bvCode = (r.out.match(/code=(-?\d+)/) || [])[1] || ''
+        const verifiedState = parseVerifiedState(r.out)
+        const rpid = (r.out.match(/rpid=(\d+)/) || [])[1] || ''
+        writeWhaleLog({
+          kind: 'comment', account: aid,
+          note: `主人视频评论(${source}) "${msg.slice(0, 30)}" → ${v.upName || ''}`.slice(0, 80),
+          target: v.bvid, success: ok, fakeSuccess,
+          skipped: r.exitCode === 12,
+          verifiedState,
+          exitCode: r.exitCode,
+          bvCode: bvCode ? Number(bvCode) : null,
+          rpid: rpid || null,
+        })
       }
     }
     const postCommentDelay = 120000 + Math.floor(Math.random() * 180000)
@@ -1880,12 +1896,12 @@ for (;;) {
               if ((g.attempts || 0) >= 3) { writeGuard(aid, { blocked: true }); console.log(`   [GUARD] 连续3次失败触发熔断`) }
             }
             const bvCode = (r.out.match(/code=(-?\d+)/) || [])[1] || ''
-            const verifiedState = (r.out.match(/\[state-check\] state=(-?\d+)/) || [])[1] || ''
+            const verifiedState = parseVerifiedState(r.out)
             writeWhaleLog({
               kind: 'comment', account: aid,
               note: `探针评论(${source}) "${msg.slice(0, 30)}" → ${v.upName || ''}`.slice(0, 80),
               target: v.bvid, success: ok, fakeSuccess,
-              verifiedState: verifiedState ? Number(verifiedState) : null,
+              verifiedState,
               exitCode: r.exitCode, bvCode: bvCode ? Number(bvCode) : null,
             })
           }

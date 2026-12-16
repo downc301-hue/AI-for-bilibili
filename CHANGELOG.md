@@ -1,5 +1,22 @@
 # CHANGELOG
 
+## v0.10.2 — 2026-12-16
+
+### 日记「已发送·未验证」「待验证」误标修复
+
+现象：评论实际已公开（匿名核验 `visible`、exit 0、有 rpid），分身日记仍显示橙色「已发送·未验证」；旁边还跟着一条永远「待验证」的发评意图记录。
+
+根因：浏览器传输层输出的是文字 `[state-check] state=visible|shadow|unknown`，而日记落盘沿用了 API 路径的数字正则 `state=(-?\d+)`，匹配不上导致 `verifiedState` 恒为 `null`；前端在 `verifiedState==null && success===true` 时回退成「已发送·未验证」。另外专栏评论和主人视频补评落最终记录时没有写 `verifiedState`；发送前的 `phase:'intent'` 记录属于意图日志，不该显示「待验证」徽章。
+
+**修复**
+- `tools/lib/bsk-comment.mjs` 导出 `parseVerifiedState()`：兼容数字与文字核验结果（`visible→0`、`shadow→7`、`unknown→null`）
+- `follow-await.mjs` / `web.mjs` 所有落盘处统一改用该解析（节奏评论、专栏评论、主人视频补评、探针评论、主人 @ 回复、工具测试）
+- 专栏评论、主人视频补评补写最终 `kind:'comment'` 记录（含 `verifiedState`、`rpid`、`fakeSuccess`）
+- 前端 `evtStatusHtml`：`phase==='intent'` 不再显示「待验证」徽章；日记接口透传 `phase`，今日统计/动作列表不计入意图记录
+- 面板/日报中评论链接同时兼容 `cv` 专栏地址
+
+---
+
 ## v0.10.1 — 2026-12-16
 
 ### 评论卡在「找不到评论框」修复（重点）

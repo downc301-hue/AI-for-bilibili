@@ -318,6 +318,7 @@ function getFilterStates(barId){
 
 function evtStatusHtml(ev){
   if(ev.kind!=='comment')return '';
+  if(ev.phase==='intent')return '';
   var BS='background:#ff4d4f;color:#fff';
   if(ev.quotaBlocked)return '<span style="background:#722ed1;color:#fff;padding:1px 6px;border-radius:10px;font-size:11px;margin-left:6px">⛔ 限额拦截</span>';
   if(ev.fakeSuccess)return '<span style="background:#ff4d4f;color:#fff;padding:1px 6px;border-radius:10px;font-size:11px;margin-left:6px">⚠️ 风控吞了</span>';

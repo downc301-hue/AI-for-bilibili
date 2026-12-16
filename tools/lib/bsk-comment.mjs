@@ -22,6 +22,17 @@ const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
 
 function sleep(ms) { return new Promise(r => setTimeout(r, ms)) }
 
+// 解析子进程输出里的公开性核验结果 → 数字状态（0 公开，非 0 异常，null 未判定）
+// API 路径输出 `[state-check] state=0`；浏览器路径输出 `[state-check] state=visible|shadow|unknown`
+export function parseVerifiedState(out) {
+  const m = String(out || '').match(/\[state-check\] state=(-?\d+|visible|shadow|unknown)/)
+  if (!m) return null
+  if (m[1] === 'visible') return 0
+  if (m[1] === 'shadow') return 7
+  if (m[1] === 'unknown') return null
+  return Number(m[1])
+}
+
 function runBsk(bskPath, args, { timeoutMs = 60_000 } = {}) {
   const r = spawnSync(bskPath, args, { encoding: 'utf8', timeout: timeoutMs, windowsHide: true })
   const stdout = String(r.stdout || '')

@@ -428,7 +428,7 @@ AI-for-bilibili/
 ├── font/                         # 图标字体
 ├── ecosystem.config.cjs          # PM2 配置（cwd 用 __dirname 自动适配）
 ├── .gitignore                    # 已排除凭据/运行时数据/node_modules
-├── package.json                  # 版本号（v0.10.1）
+├── package.json                  # 版本号（v0.10.2）
 ├── LICENSE                       # MIT
 └── README.md
 ```
@@ -524,6 +524,15 @@ src/follow-await.mjs
 | 删品牌 | 删 `logo/` PNG + 删 `app.brand.js` 里的那行 | 刷新浏览器 |
 
 ---
+
+## 📚 v0.10.2 更新日志
+
+| 改动 | 文件 | 说明 |
+|------|------|------|
+| 🏷️ 修复「已发送·未验证」误标 | bsk-comment.mjs / follow-await.mjs / web.mjs | 浏览器核验输出 `visible/shadow/unknown`，统一由 `parseVerifiedState()` 映射为数字状态，公开评论正确显示「✓ 公开可见」 |
+| 📝 补全最终记录 | follow-await.mjs | 专栏评论、主人视频补评补写 `verifiedState` / `rpid` / `fakeSuccess` |
+| 🧹 意图记录不再显示「待验证」 | app.core.js / web.mjs | `phase:'intent'` 隐藏状态徽章；日记接口透传 phase，统计与动作列表不计入意图记录 |
+| 🔗 专栏链接兼容 | web.mjs | 评论动作链接识别 `cv` 号，指向专栏页而非视频页 |
 
 ## 📚 v0.10.1 更新日志
 

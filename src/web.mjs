@@ -11,6 +11,7 @@ import { parseSeasonId, resolveBangumi } from '../tools/commands/bangumi.mjs'
 import { startCookieHeartbeat, stopCookieHeartbeat, fetchWithBiliCookies, heartbeat, getCookieStatus } from './cookie-keeper.mjs'
 import { auditCookieWrite } from './cookie-audit.mjs'
 import { loadIndex, addFromBuffer, importDirectory, updateMaterial, removeMaterial, materialStats, materialPath } from '../tools/lib/materials.mjs'
+import { parseVerifiedState } from '../tools/lib/bsk-comment.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
@@ -113,6 +114,7 @@ function groupWhaleLog(logs) {
     if (!note) continue
     grouped[d].push({
       kind, target, note,
+      phase: e.phase || '',
       tool: e.tool || '',
       success: typeof e.success === 'boolean' ? e.success : null,
       fakeSuccess: !!e.fakeSuccess,
@@ -1391,9 +1393,9 @@ async function api(req, res, pathname) {
           note: e.note || '',
           success: e.success !== false,
         })
-      } else if (e.kind === 'comment') {
+      } else if (e.kind === 'comment' && e.phase !== 'intent') {
         comments++
-        if (e.target) actions.push({ t: e.at, tool: 'comment', target: e.target, link: `https://www.bilibili.com/video/${e.target}`, note: e.note || e.text || '', success: e.success !== false, fakeSuccess: !!e.fakeSuccess, verifiedState: e.verifiedState ?? null })      }
+        if (e.target) actions.push({ t: e.at, tool: 'comment', target: e.target, link: /^cv\d+$/.test(e.target) ? `https://www.bilibili.com/read/${e.target}/` : `https://www.bilibili.com/video/${e.target}`, note: e.note || e.text || '', success: e.success !== false, fakeSuccess: !!e.fakeSuccess, verifiedState: e.verifiedState ?? null })      }
     }
     return send(res, 200, JSON.stringify({
       date: today,
@@ -1750,7 +1752,7 @@ async function api(req, res, pathname) {
       const code = await new Promise(resolve => child.on('close', resolve))
       const fakeSuccess = code === 7
       const ok = code === 0
-      const verifiedState = (out.match(/\[state-check\] state=(-?\d+)/) || [])[1] || ''
+      const verifiedState = parseVerifiedState(out)
       if (!ok && !fakeSuccess) {
         return send(res, 500, JSON.stringify({ error: `评论发送失败(code=${code}): ${err.trim() || out.trim()}` }))
       }
@@ -1780,7 +1782,7 @@ async function api(req, res, pathname) {
         }
       }
       const ownerRpid = (String(out).match(/rpid=(\d+)/) || [])[1] || null
-      fs.appendFileSync(PATHS.whaleLogFile, JSON.stringify({ at: new Date().toISOString(), kind: 'comment', account: ac.accountId ? String(ac.accountId) : 'default', note: `回复主人 @：${content.slice(0, 60)} → ${replyText.slice(0, 80)}`, target: String(bvid || ''), success: ok, fakeSuccess: fakeSuccess, verifiedState: verifiedState ? Number(verifiedState) : null, exitCode: code, rpid: ownerRpid }) + '\n')
+      fs.appendFileSync(PATHS.whaleLogFile, JSON.stringify({ at: new Date().toISOString(), kind: 'comment', account: ac.accountId ? String(ac.accountId) : 'default', note: `回复主人 @：${content.slice(0, 60)} → ${replyText.slice(0, 80)}`, target: String(bvid || ''), success: ok, fakeSuccess: fakeSuccess, verifiedState, exitCode: code, rpid: ownerRpid }) + '\n')
       return send(res, 200, JSON.stringify({ ok: true, message: replyText, comment_result: out.trim().slice(0, 300) }))
     } catch (e) {
       return send(res, 500, JSON.stringify({ error: String(e.message) }))
@@ -2100,7 +2102,7 @@ function spawnCommentTool(res, args) {
       const ac = getActiveAccountCreds()
       const fakeSuccess = code === 7
       const ok = code === 0
-      const verifiedState = (buf.match(/\[state-check\] state=(-?\d+)/) || [])[1] || ''
+      const verifiedState = parseVerifiedState(buf)
       const quotaHit = code === 2 || buf.includes('拒绝发送')
       const bvCode = (buf.match(/code=(-?\d+)/) || [])[1] || ''
       const bvMsg = (buf.match(/message=([^\n]+)/) || [])[1] || ''
@@ -2118,7 +2120,7 @@ function spawnCommentTool(res, args) {
         target: bvid || '',
         success: ok,
         fakeSuccess: fakeSuccess,
-        verifiedState: verifiedState ? Number(verifiedState) : null,
+        verifiedState,
         exitCode: code ?? 0,
         bvCode: bvCode ? Number(bvCode) : null,
         bvMessage: bvMsg || null,
