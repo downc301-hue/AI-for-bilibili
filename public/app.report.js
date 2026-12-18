@@ -78,7 +78,7 @@ function loadDailyReport() {
           node.dataset.href='';
         }
         if (a.tool === 'comment') {
-          var fakeEv = { kind: 'comment', quotaBlocked: false, fakeSuccess: !!a.fakeSuccess, verifiedState: a.verifiedState, success: a.success, exitCode: null };
+          var fakeEv = { kind: 'comment', quotaBlocked: false, fakeSuccess: !!a.fakeSuccess, verifiedState: a.verifiedState, success: a.success, exitCode: null, recheck: a.recheck || null };
           var badge = typeof window.evtStatusHtml === 'function' ? window.evtStatusHtml(fakeEv) : '';
           var noteEl = node.querySelector('.evt-note');
           noteEl.textContent = note;

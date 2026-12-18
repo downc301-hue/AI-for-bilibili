@@ -428,7 +428,7 @@ AI-for-bilibili/
 ├── font/                         # 图标字体
 ├── ecosystem.config.cjs          # PM2 配置（cwd 用 __dirname 自动适配）
 ├── .gitignore                    # 已排除凭据/运行时数据/node_modules
-├── package.json                  # 版本号（v0.10.2）
+├── package.json                  # 版本号（v0.10.3）
 ├── LICENSE                       # MIT
 └── README.md
 ```
@@ -524,6 +524,14 @@ src/follow-await.mjs
 | 删品牌 | 删 `logo/` PNG + 删 `app.brand.js` 里的那行 | 刷新浏览器 |
 
 ---
+
+## 📚 v0.10.3 更新日志
+
+| 改动 | 文件 | 说明 |
+|------|------|------|
+| 🔁 发评核验轮询等待 | bsk-comment.mjs | 刚发布时公开列表刷新有延迟，轮询约 60s 再判定，避免一次没查到就误判 shadow |
+| 🕵️ 延迟复核 + 自动更正 | follow-await.mjs | 1 分钟内~3 小时按 rpid 周期复核；确认可见后回写日记为成功，并撤销误判的熔断/装饰型冷却 |
+| 🟢 复核徽章优先 | app.core.js / web.mjs / app.report.js | 复核可见显示绿色「✓ 复核可见」，优先于发送时初判的红标 |
 
 ## 📚 v0.10.2 更新日志
 

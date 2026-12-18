@@ -201,7 +201,7 @@ function readNewRpid(bskPath, scope, botMid, needle) {
 }
 
 // ── 匿名核验公开性（无 cookie；限流 -352 → unknown）───────────────────
-async function checkPublic(aid, rpid, botMid, needle, replyType = 1) {
+export async function checkPublic(aid, rpid, botMid, needle, replyType = 1) {
   const headers = { 'user-agent': UA, referer: 'https://www.bilibili.com/' }
   let reachable = false, found = false
   const rpidStr = String(rpid || '')
@@ -232,7 +232,9 @@ async function checkPublic(aid, rpid, botMid, needle, replyType = 1) {
   }
   for (const mode of [2, 0, 3]) {
     let next = 0
-    for (let p = 0; p < 8; p++) {
+    // mode=2 是最新评论（刚发的评论在这里最先出现，多翻几页）；0/3 只做兜底，少翻几页缩短轮询耗时
+    const maxPages = mode === 2 ? 8 : 3
+    for (let p = 0; p < maxPages; p++) {
       try {
         const res = await fetch(`https://api.bilibili.com/x/v2/reply/main?type=1&oid=${aid}&mode=${mode}&next=${next}&ps=20&plat=1`, { headers })
         const j = await res.json()
@@ -522,7 +524,24 @@ export async function sendCommentViaBrowser({ bskPath, scope, bvid, aid, message
   emit('rpid', rpid || '(未取到)')
 
   // 匿名核验，定 exit code
-  const status = await checkPublic(aid, rpid, botMid, message, replyType)
+  // 2026-12-18 实测：刚点发布时匿名公开列表有缓存/审核延迟，10 秒内查不到不代表被吞
+  // （rpid 323492597201 当时判 shadow，稍后匿名 mode=2 最新列表可见）。这里轮询等待再下结论；
+  // 仍未出现则交给上层 follow-await 的延迟复核（见 runPendingCommentRechecks）。
+  let status = 'unknown'
+  let verifyAttempt = 0
+  const verifyWaits = [4000, 6000, 8000, 10000, 12000, 15000]
+  const verifyBudgetMs = Math.max(0, Number(process.env.BSK_VERIFY_WAIT_MS ?? 60_000))
+  const verifyStart = Date.now()
+  for (;;) {
+    verifyAttempt++
+    status = await checkPublic(aid, rpid, botMid, message, replyType)
+    const elapsed = Date.now() - verifyStart
+    log(`[state-check] attempt=${verifyAttempt} anonymous=${status} elapsed=${Math.round(elapsed / 1000)}s`)
+    if (status === 'visible') break
+    const wait = verifyWaits[Math.min(verifyAttempt - 1, verifyWaits.length - 1)]
+    if (elapsed + wait > verifyBudgetMs) break
+    await sleep(wait)
+  }
   log(`[state-check] anonymous=${status}`)
   emit('verify', status)
   let code

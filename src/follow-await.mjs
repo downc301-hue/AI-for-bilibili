@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process'
 import { PATHS } from './config.mjs'
 import { chat } from './doubao-client.mjs'
 import { searchVideos, browseFavorites, searchFanWorks } from '../tools/lib/watch.mjs'
-import { sendCommentViaBrowser, parseVerifiedState } from '../tools/lib/bsk-comment.mjs'
+import { sendCommentViaBrowser, parseVerifiedState, checkPublic } from '../tools/lib/bsk-comment.mjs'
 
 process.on('unhandledRejection', (err) => { console.error('[ERR] unhandledRejection:', err?.message || err) })
 process.on('uncaughtException', (err) => { console.error('[ERR] uncaughtException:', err?.message || err) })
@@ -612,6 +612,142 @@ function writeWhaleLog(entry) {
     const line = JSON.stringify({ at: new Date().toISOString(), ...entry }) + '\n'
     fs.appendFileSync(p, line)
   } catch {}
+}
+
+// ── 评论 shadow 延迟复核（2026-12-18）───────────────────────────────────
+// 现象：刚点发布 ~10s 时匿名列表还没刷新，checkPublic 返回 shadow → exit 7 →
+// 日记记成「风控吞了」并触发装饰型冷却/熔断；过一会儿评论其实公开可见。
+// 补救：发评后 1 分钟 ~ 3 小时内，每 4 分钟用匿名列表按 rpid 复核一次（最多 10 次）；
+// 一旦确认公开，回写日记记录（改判成功）并撤销误判带来的熔断/冷却。
+const RECHECK_MIN_AGE_MS = 60 * 1000
+const RECHECK_MAX_AGE_MS = 3 * 3600 * 1000
+const RECHECK_ATTEMPT_GAP_MS = 4 * 60 * 1000
+const RECHECK_MAX_TRIES = 10
+const RECHECK_FILE = path.join(DATA_DIR, 'comment-recheck-state.json')
+
+const _aidCache = new Map()
+async function resolveAidCached(bvid) {
+  if (_aidCache.has(bvid)) return _aidCache.get(bvid)
+  try {
+    const j = await fetch(`https://api.bilibili.com/x/web-interface/view?bvid=${bvid}`, {
+      headers: { 'user-agent': UA, referer: 'https://www.bilibili.com/' },
+    }).then(r => r.json())
+    const aid = j?.code === 0 ? String(j.data?.aid || '') : ''
+    if (aid) _aidCache.set(bvid, aid)
+    return aid
+  } catch { return '' }
+}
+
+function undoFalseShadow(fx) {
+  const aid = fx.account || ''
+  if (!aid) return
+  try {
+    const m = readJson(COMMENT_GUARD_FILE, {})
+    const g = m[aid]
+    if (g && g.success === false) {
+      const failTs = Number(g.lastFailAt || 0)
+      const entryTs = new Date(fx.at || 0).getTime()
+      // 只有这条误判就是最近一次失败操作（时间对得上）才撤销，避免清掉真正的风控熔断
+      if (!failTs || Math.abs(failTs - entryTs) <= 5 * 60 * 1000) {
+        g.blocked = false
+        g.success = true
+        g.lastFailAt = 0
+        g.note = `评论 rpid=${fx.rpid} 复核公开可见，已撤销误判熔断`
+        m[aid] = g
+        writeJson(COMMENT_GUARD_FILE, m)
+        console.log(`   [recheck] 已撤销账号(${aid})的误判熔断`)
+      }
+    }
+    if (fx.styled && styledCooldownToday()) {
+      setStyledCooldown(false)
+      console.log(`   [recheck] 已撤销今日装饰型评论冷却`)
+    }
+  } catch (e) { console.log(`   [recheck] 撤销误判失败: ${e.message}`) }
+}
+
+async function runPendingCommentRechecks() {
+  let entries
+  try {
+    entries = fs.readFileSync(PATHS.whaleLogFile, 'utf8').split('\n').filter(Boolean)
+      .map(l => { try { return JSON.parse(l) } catch { return null } })
+  } catch { return }
+  const state = readJson(RECHECK_FILE, {})
+  const now = Date.now()
+  const fixes = []
+  for (const e of entries) {
+    if (!e || e.kind !== 'comment') continue
+    if (e.fakeSuccess !== true) continue
+    if (e.recheck && e.recheck.visible === true) continue
+    const rpid = String(e.rpid || '')
+    if (!rpid) continue
+    const target = String(e.target || '')
+    const isCv = /^cv\d+$/.test(target)
+    const isBv = /^BV/i.test(target)
+    if (!isCv && !isBv) continue
+    const age = now - new Date(e.at || 0).getTime()
+    if (age < RECHECK_MIN_AGE_MS || age > RECHECK_MAX_AGE_MS) continue
+    const st = state[rpid] || { tries: 0, lastAt: 0 }
+    if (st.tries >= RECHECK_MAX_TRIES) continue
+    if (st.lastAt && now - st.lastAt < RECHECK_ATTEMPT_GAP_MS) continue
+    const aid = isCv ? target.slice(2) : await resolveAidCached(target)
+    if (!aid) continue
+    const status = await checkPublic(aid, rpid, '', '', isCv ? 12 : 1)
+    st.tries = (st.tries || 0) + 1
+    st.lastAt = now
+    if (status === 'visible') {
+      fixes.push({ at: e.at, rpid, target, account: e.account || '', styled: e.styled === true })
+      state[rpid] = { ...st, resolved: true }
+      console.log(`   [recheck] ✅ rpid=${rpid} ${target} 公开可见 → 更正原「被吞」判定`)
+    } else {
+      state[rpid] = st
+      if (st.tries === 1) console.log(`   [recheck] rpid=${rpid} ${target} 暂未查到（${status}），稍后再查`)
+    }
+    await new Promise(r => setTimeout(r, 500))
+  }
+  writeJson(RECHECK_FILE, state)
+  if (!fixes.length) return
+  // 复核确认可见：回写 whale-log（重新读最新内容按 at+rpid 匹配，缩小并发追加丢行风险）
+  try {
+    const lines = fs.readFileSync(PATHS.whaleLogFile, 'utf8').split('\n').filter(Boolean)
+    let applied = 0
+    const out = lines.map(line => {
+      let e
+      try { e = JSON.parse(line) } catch { return line }
+      // 同步更正过程摘要里的「核验=shadow」
+      if (e.kind === 'thought' && e.event === 'browser-comment' && typeof e.note === 'string' && e.note.includes('核验=shadow')) {
+        const th = fixes.find(f => e.note.includes(`rpid=${f.rpid}`))
+        if (th) {
+          e.note = e.note.replace('核验=shadow', '核验=shadow→recheck可见')
+          return JSON.stringify(e)
+        }
+        return line
+      }
+      if (e.kind !== 'comment' || e.fakeSuccess !== true) return line
+      const fx = fixes.find(f => f.at === e.at && String(e.rpid || '') === f.rpid)
+      if (!fx) return line
+      applied++
+      e.success = true
+      e.fakeSuccess = false
+      e.verifiedState = 0
+      e.exitCode = 0
+      if ('bvCode' in e) e.bvCode = 0
+      e.recheck = { at: new Date().toISOString(), visible: true, method: 'anon-reply-main' }
+      return JSON.stringify(e)
+    })
+    if (applied) {
+      const tmp = PATHS.whaleLogFile + '.tmp-recheck'
+      fs.writeFileSync(tmp, out.join('\n') + '\n')
+      fs.renameSync(tmp, PATHS.whaleLogFile)
+    }
+  } catch (err) { console.log(`   [recheck] 回写日记失败: ${err.message}`) }
+  for (const fx of fixes) {
+    undoFalseShadow(fx)
+    writeWhaleLog({
+      kind: 'thought', event: 'comment-recheck',
+      note: `复核确认评论公开可见（已撤销误判「被吞」）rpid=${fx.rpid} → ${fx.target}`.slice(0, 120),
+      target: fx.target,
+    })
+  }
 }
 
 const processed = new Set(readJson(PROCESSED_FILE, []))
@@ -1805,6 +1941,7 @@ for (;;) {
     try { await runOwnerSelfCheck() } catch (e) { console.log(`   [self-check] err: ${e.message}`) }
     try { await runDailyFollowSync() } catch (e) { console.log(`   [follow-sync] err: ${e.message}`) }
     try { await runDailyCoinToOwner() } catch (e) { console.log(`   [daily-coin] err: ${e.message}`) }
+    try { await runPendingCommentRechecks() } catch (e) { console.log(`   [recheck] err: ${e.message}`) }
 
     const feedItems = await fetchFeed().catch(e => { console.log(`  [${rounds}] feed err: ${e.message}`); return [] })
     const ownerItems = await fetchOwnerFeed().catch(e => { console.log(`  [${rounds}] owner feed err: ${e.message}`); return [] })
@@ -1897,12 +2034,14 @@ for (;;) {
             }
             const bvCode = (r.out.match(/code=(-?\d+)/) || [])[1] || ''
             const verifiedState = parseVerifiedState(r.out)
+            const rpid = (r.out.match(/rpid=(\d+)/) || [])[1] || ''
             writeWhaleLog({
               kind: 'comment', account: aid,
               note: `探针评论(${source}) "${msg.slice(0, 30)}" → ${v.upName || ''}`.slice(0, 80),
               target: v.bvid, success: ok, fakeSuccess,
               verifiedState,
               exitCode: r.exitCode, bvCode: bvCode ? Number(bvCode) : null,
+              rpid: rpid || null,
             })
           }
         } else {
