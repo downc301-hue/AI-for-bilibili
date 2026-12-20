@@ -1,5 +1,22 @@
 # CHANGELOG
 
+## v0.10.4 — 2026-12-20
+
+### 修复「所有评论都没发出去」（exit 12 浏览器传输不可用）
+
+现象：12-18 下午起评论全部失败，日记显示红色「❌ 发送失败」；实际是 exit 12 跳过。两个原因叠加：
+1. **bsk daemon 挂了**（bsk 升级到 0.7.0 / Edge 重启后没再起来）→ `findEdgeBrowser()` 找不到已连接 Edge → 直接 exit 12（日记过程摘要显示「未发布 · 浏览器传输不可用」）。
+2. **Edge 主窗口最小化时页面一直 hidden**：bsk 新开的窗口即使拉到前台，Chromium 仍判 hidden → 视频 0/0s 不播放、评论区不懒加载 → 等满 20 分钟软上限后找不到评论框 → exit 12（摘要显示「卡在 watch」）。
+
+**修复**
+- `tools/lib/bsk-comment.mjs`：`focusEdgeWindow` 先恢复所有最小化的 Edge 窗口（`IsIconic → ShowWindow SW_RESTORE`）再激活点击，最小化状态下实测干跑通过
+- `tools/lib/bsk-comment.mjs`：`watchVideoFull` 播放 60s 仍停在 0s 时提前放弃观看（不再空等 20 分钟）；超时分支回传实时读到的时长（不再显示 0）
+- `src/run-task-direct.mjs`：浏览器传输不可用的过程摘要带上原因首行（如 `browser-offline`）
+- `public/app.core.js` / `src/web.mjs` / `public/app.report.js`：exit 12 跳过记录显示灰色「⏭️ 已跳过」，不再误标「发送失败」
+- 运维：重新拉起 bsk daemon（v0.7.0），Edge 扩展已重新连接
+
+---
+
 ## v0.10.3 — 2026-12-18
 
 ### 修复「风控吞了」误判（评论其实公开可见）

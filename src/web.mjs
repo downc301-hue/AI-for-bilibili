@@ -119,6 +119,7 @@ function groupWhaleLog(logs) {
       success: typeof e.success === 'boolean' ? e.success : null,
       fakeSuccess: !!e.fakeSuccess,
       quotaBlocked: !!e.quotaBlocked,
+      skipped: !!e.skipped,
       exitCode: typeof e.exitCode === 'number' ? e.exitCode : null,
       verifiedState: typeof e.verifiedState === 'number' ? e.verifiedState : null,
       recheck: e.recheck && typeof e.recheck === 'object' ? e.recheck : null,
@@ -1396,7 +1397,7 @@ async function api(req, res, pathname) {
         })
       } else if (e.kind === 'comment' && e.phase !== 'intent') {
         comments++
-        if (e.target) actions.push({ t: e.at, tool: 'comment', target: e.target, link: /^cv\d+$/.test(e.target) ? `https://www.bilibili.com/read/${e.target}/` : `https://www.bilibili.com/video/${e.target}`, note: e.note || e.text || '', success: e.success !== false, fakeSuccess: !!e.fakeSuccess, verifiedState: e.verifiedState ?? null, recheck: e.recheck || null })      }
+        if (e.target) actions.push({ t: e.at, tool: 'comment', target: e.target, link: /^cv\d+$/.test(e.target) ? `https://www.bilibili.com/read/${e.target}/` : `https://www.bilibili.com/video/${e.target}`, note: e.note || e.text || '', success: e.success !== false, fakeSuccess: !!e.fakeSuccess, skipped: !!e.skipped, verifiedState: e.verifiedState ?? null, recheck: e.recheck || null })      }
     }
     return send(res, 200, JSON.stringify({
       date: today,

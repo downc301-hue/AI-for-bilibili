@@ -331,6 +331,8 @@ function evtStatusHtml(ev){
   // 诚实原则：verifiedState==null = 从未做过公开验证，不能声称"公开可见"
   // （2026-11-02 实锤案例：火箭军视频那条 verifiedState:null 的评论，匿名视角根本不存在）
   if(ev.success===true)return '<span style="background:#fa8c16;color:#fff;padding:1px 6px;border-radius:10px;font-size:11px;margin-left:6px">已发送·未验证</span>';
+  // exit 12 = 浏览器传输不可用，主动跳过（没点发布、不计熔断），不是发送失败
+  if(ev.skipped)return '<span style="background:#8c8c8c;color:#fff;padding:1px 6px;border-radius:10px;font-size:11px;margin-left:6px" title="浏览器不可用/评论框未加载，本次跳过未发送">⏭️ 已跳过</span>';
   if(ev.success===false)return '<span style="background:#888;color:#fff;padding:1px 6px;border-radius:10px;font-size:11px;margin-left:6px">❌ 发送失败</span>';
   if(ev.exitCode!=null&&ev.exitCode!==0)return '<span style="background:#ff4d4f;color:#fff;padding:1px 6px;border-radius:10px;font-size:11px;margin-left:6px">⚠️ 风控吞了</span>';
   return '<span style="background:#999;color:#fff;padding:1px 6px;border-radius:10px;font-size:11px;margin-left:6px">· 待验证</span>';

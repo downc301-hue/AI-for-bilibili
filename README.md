@@ -428,7 +428,7 @@ AI-for-bilibili/
 ├── font/                         # 图标字体
 ├── ecosystem.config.cjs          # PM2 配置（cwd 用 __dirname 自动适配）
 ├── .gitignore                    # 已排除凭据/运行时数据/node_modules
-├── package.json                  # 版本号（v0.10.3）
+├── package.json                  # 版本号（v0.10.4）
 ├── LICENSE                       # MIT
 └── README.md
 ```
@@ -524,6 +524,14 @@ src/follow-await.mjs
 | 删品牌 | 删 `logo/` PNG + 删 `app.brand.js` 里的那行 | 刷新浏览器 |
 
 ---
+
+## 📚 v0.10.4 更新日志
+
+| 改动 | 文件 | 说明 |
+|------|------|------|
+| 🪟 最小化 Edge 自动恢复 | bsk-comment.mjs | 激活窗口前先恢复所有最小化的 Edge 窗口，解决页面 hidden 导致视频不播/评论框不加载 |
+| ⏱️ 播放卡死提前放弃 | bsk-comment.mjs | 60s 仍停在 0s 不再空等 20 分钟；超时时长显示修正 |
+| 🏷️ 跳过不再标失败 | app.core.js / web.mjs / app.report.js | exit 12 显示灰色「⏭️ 已跳过」，摘要带上离线原因 |
 
 ## 📚 v0.10.3 更新日志
 

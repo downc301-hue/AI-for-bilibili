@@ -161,12 +161,14 @@ export async function watchVideoFull(bskPath, scope, { rate = 1.25, maxMs = 20 *
   evalValue(bskPath, scope, `(()=>{const x=document.querySelector('video');if(x){x.muted=true;x.playbackRate=${rate};x.play().catch(()=>{})}return true})()`)
   const start = Date.now()
   let lastCt = Number(v.ct) || 0
+  let lastDur = dur
   while (Date.now() - start < maxMs) {
     await sleep(3000)
     const s = evalValue(bskPath, scope, `(()=>{const x=document.querySelector('video');if(!x)return null;return {ct:x.currentTime||0,dur:x.duration||0,ended:x.ended,paused:x.paused,muted:x.muted,rate:x.playbackRate}})()`)
     if (!s) return { ok: false, error: 'video-gone', watchedSec: Math.round(lastCt) }
     const ct = Number(s.ct) || 0
-    const d = Number(s.dur) || dur
+    const d = Number(s.dur) || lastDur || dur
+    if (d > 0) lastDur = d
     // 卡住/暂停恢复（窗口切后台或被其他逻辑暂停时，重新拉起）
     if (s.paused || ct <= lastCt) {
       evalValue(bskPath, scope, `(()=>{const x=document.querySelector('video');if(x){x.muted=true;x.playbackRate=${rate};x.play().catch(()=>{})}return true})()`)
@@ -175,10 +177,16 @@ export async function watchVideoFull(bskPath, scope, { rate = 1.25, maxMs = 20 *
     if (s.ended || (d > 0 && ct / d >= targetRatio)) {
       return { ok: true, watchedSec: Math.round(ct), duration: Math.round(d), ended: !!s.ended }
     }
+    // 2026-12-20 实测：页面 hidden/播放器没起来时 currentTime 一直是 0、duration 也读不到，
+    // 死等软上限（20 分钟）只会拖慢整条评论。60 秒完全没开始播放就提前放弃观看。
+    if (Date.now() - start > 60_000 && ct <= 0.5) {
+      evalValue(bskPath, scope, `(()=>{const x=document.querySelector('video');if(x)try{x.pause()}catch(e){}return true})()`)
+      return { ok: false, error: 'video-not-playing', watchedSec: Math.round(ct), duration: Math.round(lastDur) }
+    }
   }
   // 软上限到：停止播放，继续发评（不阻断）
   evalValue(bskPath, scope, `(()=>{const x=document.querySelector('video');if(x)try{x.pause()}catch(e){}return true})()`)
-  return { ok: true, watchedSec: Math.round(lastCt), duration: Math.round(dur), timedOut: true }
+  return { ok: true, watchedSec: Math.round(lastCt), duration: Math.round(lastDur), timedOut: true }
 }
 
 // ── 从页面组件 state 读刚发评论的 rpid（--unverified，失败则空）─────────
@@ -301,6 +309,9 @@ $cb = [N.W+EnumProc]{ param($h,$l)
     [void][N.W]::GetWindowThreadProcessId($h,[ref]$pp)
     $pn = (Get-Process -Id $pp -ErrorAction SilentlyContinue).ProcessName
     if($pn -eq 'msedge'){
+      # 2026-12-20 实测：主 Edge 窗口最小化时，bsk 新开的窗口即使拉到前台，
+      # Chromium 仍判页面 hidden（评论区不加载）。先把所有最小化的 Edge 窗口恢复。
+      if([N.W]::IsIconic($h)){ [void][N.W]::ShowWindow($h,9); Start-Sleep -Milliseconds 250 }
       $sb = New-Object System.Text.StringBuilder 512
       [void][N.W]::GetWindowText($h,$sb,512)
       $t = $sb.ToString()

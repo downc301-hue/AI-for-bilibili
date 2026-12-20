@@ -464,7 +464,10 @@ async function main() {
     parts.push(pub ? '已点发布' : `未发布${steps.length ? `（卡在 ${steps[steps.length - 1].stage}）` : ''}`)
     if (rp) parts.push(`rpid=${rp.note}`)
     if (vf) parts.push(`核验=${vf.note}`)
-    if (!steps.length) parts.push(r.code === 12 ? '浏览器传输不可用' : `退出码 ${r.code}`)
+    if (!steps.length) {
+      const firstLine = String(r.out || '').split('\n')[0].slice(0, 46)
+      parts.push(r.code === 12 ? `浏览器传输不可用${firstLine ? `（${firstLine}）` : ''}` : `退出码 ${r.code}`)
+    }
     appendWhale({
       kind: 'thought',
       event: 'browser-comment',
