@@ -428,7 +428,7 @@ AI-for-bilibili/
 ├── font/                         # 图标字体
 ├── ecosystem.config.cjs          # PM2 配置（cwd 用 __dirname 自动适配）
 ├── .gitignore                    # 已排除凭据/运行时数据/node_modules
-├── package.json                  # 版本号（v0.10.5）
+├── package.json                  # 版本号（v0.10.6）
 ├── LICENSE                       # MIT
 └── README.md
 ```
@@ -524,6 +524,13 @@ src/follow-await.mjs
 | 删品牌 | 删 `logo/` PNG + 删 `app.brand.js` 里的那行 | 刷新浏览器 |
 
 ---
+
+## 📚 v0.10.6 更新日志
+
+| 改动 | 文件 | 说明 |
+|------|------|------|
+| 📝 模拟跑不写日记 | web.mjs | dry-run 未点发布，不再写入评论记录/统计，避免误显示「已发送·未验证」 |
+| ✅ 真发成功回写公开可见 | web.mjs | 浏览器真发成功记录 `verifiedState:0` + `rpid`，日记显示「✓ 公开可见」；exit 12 记录 `skipped` 显示「⏭️ 已跳过」 |
 
 ## 📚 v0.10.5 更新日志
 

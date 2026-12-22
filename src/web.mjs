@@ -2101,6 +2101,8 @@ function spawnCommentTool(res, args) {
   child.on('close', (code) => {
     res.write('\n\n[exit ' + (code ?? 0) + ']')
     res.end()
+    // 模拟跑（dry）没有点发布：不写入分身日记/统计，避免误显示「已发送」
+    if (!args.includes('--go')) return
     try {
       const ac = getActiveAccountCreds()
       const fakeSuccess = code === 7
@@ -2113,16 +2115,15 @@ function spawnCommentTool(res, args) {
       const bvid = bvidIdx >= 0 ? args[bvidIdx + 1] : ''
       const msgIdx = args.indexOf('--message')
       const msg = msgIdx >= 0 ? args[msgIdx + 1] : '(tool-test)'
-      const isGo = args.includes('--go')
-      const sourceTag = isGo ? 'tool-测试(真发)' : 'tool-测试(dry-run)'
       fs.appendFileSync(PATHS.whaleLogFile, JSON.stringify({
         at: new Date().toISOString(),
         kind: 'comment',
         account: ac.accountId ? String(ac.accountId) : 'default',
-        note: `评论(${sourceTag}) "${String(msg).slice(0, 30)}" → ${bvid}`.slice(0, 80),
+        note: `评论(tool-测试(真发)) "${String(msg).slice(0, 30)}" → ${bvid}`.slice(0, 80),
         target: bvid || '',
         success: ok,
         fakeSuccess: fakeSuccess,
+        skipped: code === 12,
         verifiedState,
         exitCode: code ?? 0,
         bvCode: bvCode ? Number(bvCode) : null,
