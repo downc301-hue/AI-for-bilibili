@@ -573,7 +573,7 @@
           </div>
           <hr style="border:none;border-top:1px dashed var(--c-border);margin:14px 0">
           <h3 style="margin:0 0 8px;font-size:14px;color:#ff4d4f">🔒 评论风控测试</h3>
-          <p class="mini" style="margin:0 0 10px">发一条真实评论，立即查公开列表 state，验证 B站是否吞评。先模拟看账号对不对，再真发。</p>
+          <p class="mini" style="margin:0 0 10px">用浏览器模拟手动发评论（与日常发评同一路径：bsk 驱动 Edge），发完查公开列表 state，验证 B站是否吞评。先模拟看浏览器/账号对不对，再真发。</p>
           <div class="row">
             <label>BV 号</label>
             <input id="ct-bvid" placeholder="如 BV13Axv6EEJU">
@@ -583,9 +583,9 @@
             <textarea id="ct-msg" rows="2" placeholder="前排占个座~ @相逢翔风 (●'◡'●)"></textarea>
           </div>
           <div class="row">
-            <button class="btn ghost" onclick="runCommentTest('dry')">① 模拟跑 · 查账号</button>
+            <button class="btn ghost" onclick="runCommentTest('dry')">① 模拟跑 · 查账号/浏览器</button>
             <button class="btn" style="background:#ff4d4f;color:#fff;border-color:#ff4d4f" onclick="runCommentTest('go')">② 真发 · 测风控</button>
-            <span class="mini" style="margin-left:auto;color:#ff4d4f">真发 = 向 B站服务器提交评论请求</span>
+            <span class="mini" style="margin-left:auto;color:#ff4d4f">真发 = 浏览器模拟点击发布（不经过 API）</span>
           </div>
           <div id="tool-result">工具输出会显示在这里...</div>
         </div>

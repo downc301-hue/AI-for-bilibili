@@ -894,7 +894,8 @@ async function api(req, res, pathname) {
   }
   if (pathname === '/tools/comment' && req.method === 'POST') {
     const body = await parseBody(req)
-    const args = ['tools/commands/comment.mjs']
+    // 走浏览器传输层模拟手动发评（与日常发评同一路径；旧 API 提交会被影子屏蔽）
+    const args = ['tools/commands/comment-browser.mjs']
     let aid = body.oid ? String(body.oid).trim() : ''
     if (!aid && body.bvid) {
       try {

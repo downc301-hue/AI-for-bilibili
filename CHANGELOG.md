@@ -1,5 +1,19 @@
 # CHANGELOG
 
+## v0.10.5 — 2026-12-22
+
+### Web UI「评论风控测试」改为浏览器模拟手动发评
+
+之前测试面板走 `tools/commands/comment.mjs`（Node fetch 直接 POST `/x/v2/reply/add`），与日常发评路径不一致，且 API 路径容易被影子屏蔽、测不准。现改为与生产同一传输层（bsk 驱动 Edge 模拟手动点击发布）。
+
+**改动**
+- `tools/commands/comment-browser.mjs`（新增）：命令行入口，校验 `browserComment.enabled` 与活跃账号/Edge 登录账号一致性 → 调 `sendCommentViaBrowser` → 按 code 0/7/9/12 输出中文结果（`--dry` 干跑到定位发布按钮不点击；`--go` 真实点击发布并匿名核验公开性）
+- `src/web.mjs`：`/tools/comment` 路由改为调用 `comment-browser.mjs`
+- `public/index.html`：面板说明、按钮文案与真发提示更新为浏览器模拟手动发评
+- `public/app.tasks.js`：确认/进度/结果 toast 适配浏览器路径（dry 看 `[dry]`/模拟完成，go 区分公开/风控/浏览器不可用跳过）
+
+---
+
 ## v0.10.4 — 2026-12-20
 
 ### 修复「所有评论都没发出去」（exit 12 浏览器传输不可用）

@@ -428,7 +428,7 @@ AI-for-bilibili/
 ├── font/                         # 图标字体
 ├── ecosystem.config.cjs          # PM2 配置（cwd 用 __dirname 自动适配）
 ├── .gitignore                    # 已排除凭据/运行时数据/node_modules
-├── package.json                  # 版本号（v0.10.4）
+├── package.json                  # 版本号（v0.10.5）
 ├── LICENSE                       # MIT
 └── README.md
 ```
@@ -524,6 +524,13 @@ src/follow-await.mjs
 | 删品牌 | 删 `logo/` PNG + 删 `app.brand.js` 里的那行 | 刷新浏览器 |
 
 ---
+
+## 📚 v0.10.5 更新日志
+
+| 改动 | 文件 | 说明 |
+|------|------|------|
+| 🧪 风控测试改走浏览器 | comment-browser.mjs / web.mjs | 「评论风控测试」与日常发评同一路径：bsk 驱动 Edge 模拟手动点击发布，匿名核验公开性 |
+| 🏷️ 面板文案对齐 | index.html / app.tasks.js | 模拟跑=开页激活评论框填文案不发布；真发=浏览器点击发布；结果区分公开/风控/浏览器不可用 |
 
 ## 📚 v0.10.4 更新日志
 

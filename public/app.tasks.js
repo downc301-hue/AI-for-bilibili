@@ -228,9 +228,9 @@ async function runCommentTest(mode){
   if(!bv){toast('请填 BV 号','error');bvEl.focus();return}
   if(!/^BV[A-Za-z0-9]+$/i.test(bv)){toast('BV 号格式不对','error');bvEl.focus();return}
   if(!msg){toast('请填评论文案','error');msgEl.focus();return}
-  if(mode==='go'&&!confirm('真的发这条评论吗？B站会收到请求。'))return;
-  toast(mode==='go'?'正在发...':'模拟跑中...','info');
-  if(resultEl){resultEl.textContent='⏳ 评论测试 ('+mode+')\n请求中，请稍候...\n';resultEl.scrollTop=0}
+  if(mode==='go'&&!confirm('真的用浏览器模拟手动发送这条评论吗？会打开 Edge 并点击发布。'))return;
+  toast(mode==='go'?'正在用浏览器发...':'模拟跑中...','info');
+  if(resultEl){resultEl.textContent='⏳ 浏览器模拟发评 ('+mode+')\n请求中，请稍候（期间不要操作 Edge 窗口）...\n';resultEl.scrollTop=0}
   try{
     var r=await fetch('/tools/comment',{
       method:'POST',
@@ -241,10 +241,11 @@ async function runCommentTest(mode){
     if(!r.ok){if(resultEl)resultEl.textContent='❌ HTTP '+r.status+'\n\n'+text;toast('请求失败','error');return}
     if(resultEl)resultEl.textContent=text||'(空输出)';
     if(mode==='dry'){
-      if(text.indexOf('[dry]')>=0)toast('模拟完成 ✓','ok');else toast('模拟跑有问题，看结果','info');
+      if(text.indexOf('[dry]')>=0||text.indexOf('模拟完成')>=0)toast('模拟完成 ✓','ok');else toast('模拟跑有问题，看结果','info');
     }else{
-      if(text.indexOf('state=0')>=0&&text.indexOf('验证通过')>=0)toast('✓ 评论真·公开！无风控','ok');
+      if(text.indexOf('验证通过')>=0)toast('✓ 评论真·公开！无风控','ok');
       else if(text.indexOf('exit 7')>=0||text.indexOf('风控预警')>=0)toast('🔒 被 B站风控了！','error');
+      else if(text.indexOf('exit 12')>=0||text.indexOf('跳过未发送')>=0)toast('⏭️ 浏览器传输不可用，已跳过','error');
       else toast('完成，看结果','info');
     }
   }catch(e){
