@@ -1682,7 +1682,7 @@ async function api(req, res, pathname) {
           mid: String(x.user?.mid || ''),
           avatar: x.user?.face || (isOwner ? ownerFace : ''),
           content: x.item?.source_content || '',
-          bvid: extractBv(x.item?.uri || ''),
+          bvid: await extractBv(x.item?.uri || ''),
           aid: x.item?.subject_id || '',
           root_id: x.item?.root_id || 0,
           source_id: x.item?.source_id || '',
@@ -1734,9 +1734,10 @@ async function api(req, res, pathname) {
       if (String(atItem.user?.mid) !== ownerMid) return send(res, 400, JSON.stringify({ error: '不是主人艾特的，按规矩不回' }))
       const aid = atItem.item?.subject_id
       const sourceId = atItem.item?.source_id
-      const root = sourceId
+      // 主人那条评论如果是楼中楼，root 要取线程根（root_id），parent 才是它本身
+      const root = Number(atItem.item?.root_id) > 0 ? atItem.item.root_id : sourceId
       const parent = sourceId
-      if (myMid && await checkAlreadyReplied(H, aid, root, parent, myMid)) {
+      if (myMid && await checkAlreadyReplied(H, aid, atItem.item?.root_id, sourceId, myMid)) {
         saveAtProcessed(String(atId))
         return send(res, 400, JSON.stringify({ error: '评论区已存在我的回复，跳过' }))
       }
@@ -1746,18 +1747,26 @@ async function api(req, res, pathname) {
       const nickname = atItem.user?.nickname || cfg.bili?.ownerName || '主人'
       const replyText = await generateAtReply(creds, cfg, nickname, content, bvid)
       if (!replyText) return send(res, 500, JSON.stringify({ error: '豆包生成空回复' }))
-      const commentScript = path.join(path.resolve(__dirname, '..'), 'tools', 'commands', 'comment.mjs')
-      const args = ['--oid', String(aid), '--bvid', bvid, '--message', replyText, '--root', String(root), '--parent', String(parent), '--go']
-      const child = spawn('node', [commentScript, ...args], { env: spawnEnv() })
+      // 走浏览器传输层模拟手动回复（与日常发评一致）：API 直发的回复会被影子屏蔽（state=17，匿名不可见）
+      const commentScript = path.join(path.resolve(__dirname, '..'), 'tools', 'commands', 'comment-browser.mjs')
+      const args = ['--oid', String(aid), '--bvid', bvid, '--message', replyText,
+        '--root', String(root), '--parent', String(parent), '--author', nickname, '--content', content, '--go']
+      const child = spawn('node', [commentScript, ...args], { cwd: path.resolve(__dirname, '..'), env: spawnEnv() })
       let out = '', err = ''
       child.stdout.on('data', b => out += b.toString())
       child.stderr.on('data', b => err += b.toString())
       const code = await new Promise(resolve => child.on('close', resolve))
       const fakeSuccess = code === 7
+      const sent = code === 0 || code === 9
       const ok = code === 0
       const verifiedState = parseVerifiedState(out)
-      if (!ok && !fakeSuccess) {
-        return send(res, 500, JSON.stringify({ error: `评论发送失败(code=${code}): ${err.trim() || out.trim()}` }))
+      if (!sent && !fakeSuccess) {
+        if (code === 12) {
+          const olines = String(out || '').split('\n').map(s => s.trim()).filter(Boolean)
+          const detail = (olines.filter(s => /^browser-/.test(s)).slice(-2).join(' | ') || olines.slice(-2).join(' | ')).slice(0, 220)
+          return send(res, 500, JSON.stringify({ error: `浏览器传输不可用（${detail || 'Edge 未运行 / 窗口被遮挡 / 找不到目标评论'}），本次未发出` }))
+        }
+        return send(res, 500, JSON.stringify({ error: `评论发送失败(code=${code}): ${err.trim() || out.trim().slice(-300)}` }))
       }
       const ac = getActiveAccountCreds()
       if (fakeSuccess) {
@@ -1997,14 +2006,21 @@ function saveAtProcessed(id) {
 async function checkAlreadyReplied(H, aid, rootId, sourceId, myMid) {
   if (!aid || !myMid) return false
   try {
-    const root = sourceId && Number(sourceId) > 0 ? Number(sourceId)
-               : rootId && Number(rootId) > 0 ? Number(rootId)
+    const root = rootId && Number(rootId) > 0 ? Number(rootId)
+               : sourceId && Number(sourceId) > 0 ? Number(sourceId)
                : Number(aid)
-    const r = await fetch(`https://api.bilibili.com/x/v2/reply/reply?type=1&oid=${aid}&root=${root}`, { headers: H })
-    const j = await r.json()
-    if (j.code !== 0) return false
-    const replies = j.data?.replies || []
-    return replies.some(c => String(c.member?.mid) === String(myMid))
+    // 用匿名视角查（不带 Cookie）：被影子屏蔽、仅自己可见的回复不能算「已回复」，
+    // 否则会把未成功的 @ 误记进 at-processed（2026-12-26 实测：API 直发的回复 state=17，匿名 0 条）
+    const anon = { 'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36', referer: 'https://www.bilibili.com/' }
+    for (let pn = 1; pn <= 3; pn++) {
+      const r = await fetch(`https://api.bilibili.com/x/v2/reply/reply?type=1&oid=${aid}&root=${root}&pn=${pn}&ps=20`, { headers: anon })
+      const j = await r.json()
+      if (j.code !== 0) return false
+      const replies = j.data?.replies || []
+      if (replies.some(c => String(c.member?.mid) === String(myMid))) return true
+      if (replies.length < 20) break
+    }
+    return false
   } catch {
     return false
   }

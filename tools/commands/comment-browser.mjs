@@ -19,10 +19,14 @@ for (let i = 2; i < process.argv.length; i++) {
 const bvid = String(args.get('bvid') || '').trim()
 let aid = String(args.get('oid') || args.get('aid') || '').trim()
 const message = String(args.get('message') || '').trim()
+const root = String(args.get('root') || '').trim()
+const parent = String(args.get('parent') || '').trim()
+const targetAuthor = String(args.get('author') || '').trim()
+const targetContent = String(args.get('content') || '').trim()
 const dryRun = args.has('dry')
 const go = args.has('go')
 if (!bvid || !message || dryRun === go) {
-  console.error('usage: --bvid <BV...> --message "..." --dry|--go')
+  console.error('usage: --bvid <BV...> --message "..." [--root <rpid> --parent <rpid> --author <昵称> --content <原文>] --dry|--go')
   process.exit(2)
 }
 
@@ -60,11 +64,14 @@ if (!aid) {
   process.exit(12)
 }
 
+const isChildReply = !!(root && parent)
 console.log(`=== 浏览器模拟手动发评（${dryRun ? '模拟跑，不发布' : '真发'}）===`)
-console.log(`  目标: ${bvid} (aid=${aid})`)
+console.log(`  目标: ${bvid} (aid=${aid})${isChildReply ? ` · 回复评论 root=${root}` : ''}`)
 console.log(`  账号: mid=${botMid || '?'} · 传输: bsk Edge（${String(bcfg.bskPath || 'bsk').split(/[\\/]/).pop()}）`)
 console.log(`  文案: ${message}`)
-console.log('  流程: 打开视频页 → 找评论框 → 真实点击激活 → 填入文案' + (dryRun ? '（不点发布）' : ' → 点发布 → 匿名核验公开性'))
+console.log(isChildReply
+  ? '  流程: 打开视频页 → 找到目标评论点「回复」→ 激活回复框 → 填入文案' + (dryRun ? '（不点发布）' : ' → 点发布 → 匿名核验公开性')
+  : '  流程: 打开视频页 → 找评论框 → 真实点击激活 → 填入文案' + (dryRun ? '（不点发布）' : ' → 点发布 → 匿名核验公开性'))
 console.log('  ⏳ 请稍候（期间不要操作 Edge 窗口）...')
 
 const r = await sendCommentViaBrowser({
@@ -73,6 +80,7 @@ const r = await sendCommentViaBrowser({
   bvid, aid, message, botMid,
   dryRun,
   watch: { enabled: false },
+  root, parent, targetAuthor, targetContent,
   onEvent: (ev) => { if (ev.note) console.log(`  · ${ev.note}`) },
 })
 
@@ -81,16 +89,16 @@ console.log(String(r.out || '').trim())
 console.log('--- 结果 ---')
 if (dryRun) {
   if (r.code === 0) {
-    console.log('  ✅ 模拟完成：浏览器在线、页面可见、评论框已激活、文案已填入、发布按钮已定位；未点发布')
+    console.log(`  ✅ 模拟完成：浏览器在线、页面可见、${isChildReply ? '回复框' : '评论框'}已激活、文案已填入、发布按钮已定位；未点发布`)
     console.log('[dry] 未发送。确认没问题后再点「② 真发 · 测风控」')
     process.exit(0)
   }
-  console.log(`  ❌ 模拟失败（code=${r.code}）：浏览器不可用 / 评论框未加载或未激活，详见上方过程输出`)
+  console.log(`  ❌ 模拟失败（code=${r.code}）：浏览器不可用 / ${isChildReply ? '目标评论或回复框' : '评论框'}未加载或未激活，详见上方过程输出`)
   process.exit(r.code || 12)
 }
 const status = parseVerifiedState(r.out)
 if (r.code === 0) {
-  console.log(`  ★ 验证通过：评论真·公开 ✓（rpid=${r.rpid || '?'} state=${status ?? 0}）`)
+  console.log(`  ★ 验证通过：${isChildReply ? '回复' : '评论'}真·公开 ✓（rpid=${r.rpid || '?'} state=${status ?? 0}）`)
   process.exit(0)
 }
 if (r.code === 7) {

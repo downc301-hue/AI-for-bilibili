@@ -428,7 +428,7 @@ AI-for-bilibili/
 ├── font/                         # 图标字体
 ├── ecosystem.config.cjs          # PM2 配置（cwd 用 __dirname 自动适配）
 ├── .gitignore                    # 已排除凭据/运行时数据/node_modules
-├── package.json                  # 版本号（v0.10.6）
+├── package.json                  # 版本号（v0.10.7）
 ├── LICENSE                       # MIT
 └── README.md
 ```
@@ -524,6 +524,15 @@ src/follow-await.mjs
 | 删品牌 | 删 `logo/` PNG + 删 `app.brand.js` 里的那行 | 刷新浏览器 |
 
 ---
+
+## 📚 v0.10.7 更新日志
+
+| 改动 | 文件 | 说明 |
+|------|------|------|
+| 💬 主人 @ 回复走浏览器 | bsk-comment.mjs / comment-browser.mjs / web.mjs | API 直发子回复被影子屏蔽（state=17）且核验空等 165s；改为 bsk 驱动 Edge 点目标评论「回复」→ 填文案 → 发布，匿名核验公开，约 36s 完成 |
+| 🕵️ 判重改匿名视角 | web.mjs | `checkAlreadyReplied` 不带 Cookie，只认公开可见回复，不再把影子回复误记为已回复；root 优先 `root_id` |
+| 🔧 修复 bvid 返回 `{}` | web.mjs | `/api/at-me` 中 `extractBv` 补 `await` |
+| 🪟 SYSTEM 下浏览器离线 | bsk-comment.mjs | `runBsk` 显式传 `BSK_HOME` 指向真实用户 `.bsk`，避免 Web 服务以 SYSTEM 运行时误报 `browser-offline` |
 
 ## 📚 v0.10.6 更新日志
 

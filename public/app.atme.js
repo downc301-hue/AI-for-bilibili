@@ -45,7 +45,7 @@ async function replyAtEvent(id){
   var btn=document.getElementById('reply-btn-'+id);
   var resEl=document.getElementById('reply-result-'+id);
   if(!btn)return;
-  btn.disabled=true;btn.textContent='生成中...';
+  btn.disabled=true;btn.textContent='发送中...';
   if(resEl)resEl.innerHTML='';
   try{
     var r=await fetch('/api/reply-at',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:String(id)})});

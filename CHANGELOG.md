@@ -1,5 +1,31 @@
 # CHANGELOG
 
+## v0.10.7 — 2026-12-26
+
+### 主人 @ 回复改走浏览器传输层，修复「点了很久仍失败」
+
+问题：`/api/reply-at` 走 `comment.mjs`（Node fetch 直发 `x/v2/reply/add`），B 站对 API 直发的子回复影子屏蔽——接口返回 code=0 + rpid，但 Cookie 视角 `state=17` 仅自己可见、匿名查不到；随后轮询核验 10+20+30+45+60=165s 才 exit 7，一次点击要等近 3 分钟仍失败。同时 `/api/at-me` 判重带 Cookie，会把影子回复误当「已回复」写进 at-processed，并把 `ownerReplyConsecFail` 推到 2（再失败一次触发 48h 冷却）。
+
+**改动**
+- `tools/lib/bsk-comment.mjs`：
+  - 新增子回复模式（`root`+`parent`）：快照里按作者昵称 + 正文片段定位目标评论的「回复」按钮 → 点击 → 定位 `textbox "回复 @xxx"` → 激活 → 填入文案 → 点发布
+  - 新增 `checkPublicChild`：匿名查 `x/v2/reply/reply` 核验子回复是否公开可见
+  - `runBsk` 显式传 `BSK_HOME`（Web 服务以 SYSTEM 运行，bsk 用 Known Folder 定位 home 会落到 systemprofile，误报 `browser-offline`）
+  - `browser-offline` 日志附带 `bsk status` 错误片段，便于排查
+- `tools/commands/comment-browser.mjs`：新增 `--root --parent --author --content` 参数与子回复流程日志/结果文案
+- `src/web.mjs`：
+  - `/api/reply-at` 改为调用 `comment-browser.mjs`（浏览器模拟手动回复），root 取 `root_id`（楼中楼线程根）、parent 取 `source_id`；code 12 返回具体 `browser-*` 原因
+  - `checkAlreadyReplied` 改为匿名视角查询（只认公开可见回复），避免把影子回复误标为已回复；root 优先 `root_id`
+  - 修复 `/api/at-me` 中 `extractBv` 未 `await` 导致 bvid 返回 `{}`
+- `public/app.atme.js`：按钮文案「生成中...」→「发送中...」
+
+**验证（2026-12-26 21:24）**
+- 真实回复 @ `1232756830937091`（BV1Poyaz8Ep4，root=328192539216）：HTTP 200，耗时约 36s
+- 匿名 `reply/reply` 可见：rpid `328194292240`、mid `1184594322`、`state=0`，内容与文案一致
+- `at-processed.json` 已写入该 id，`comment-guard.json` 中 `ownerReplyConsecFail` 归 0，whale-log 记录 `success:true verifiedState:0`
+
+---
+
 ## v0.10.6 — 2026-12-22
 
 ### 评论风控测试：日记只记录点过发布的真发，并正确回写成功状态

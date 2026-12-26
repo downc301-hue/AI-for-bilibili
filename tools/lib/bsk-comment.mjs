@@ -34,7 +34,11 @@ export function parseVerifiedState(out) {
 }
 
 function runBsk(bskPath, args, { timeoutMs = 60_000 } = {}) {
-  const r = spawnSync(bskPath, args, { encoding: 'utf8', timeout: timeoutMs, windowsHide: true })
+  // Web 服务以 SYSTEM 身份运行，bsk 用 Windows Known Folder 定位 home 会落到 systemprofile，
+  // 找不到用户的 daemon.json → 误报「无已连接的 Edge 浏览器」。显式指定 BSK_HOME 到真实用户的 .bsk。
+  const home = process.env.USERPROFILE || process.env.HOME || homedir()
+  const env = { ...process.env, BSK_HOME: process.env.BSK_HOME || join(home, '.bsk') }
+  const r = spawnSync(bskPath, args, { encoding: 'utf8', timeout: timeoutMs, windowsHide: true, env })
   const stdout = String(r.stdout || '')
   const stderr = String(r.stderr || '')
   return { code: r.status ?? (r.error ? -1 : 0), stdout, stderr, error: r.error ? String(r.error) : '' }
@@ -103,6 +107,42 @@ function findCommentTextboxRef(text) {
 // 定位发布按钮：精确 button "发布"
 function findPublishButtonRef(text) {
   const m = /@e(\d+)\s+button\s+"发布"/.exec(text || '')
+  return m ? `@e${m[1]}` : null
+}
+
+// 子回复模式：定位目标评论（按作者昵称 + 正文片段）下方的「回复」按钮
+// 快照结构（2026-12-26 实测）：
+//   @e84 link "相逢翔风" ...
+//   paragraph "当你不招人稀罕怎么办？"
+//   @e88 button "回复" [ctx: 3小时前]
+function findCommentReplyButtonRef(text, { author = '', content = '' } = {}) {
+  if (!author) return null
+  const esc = String(author).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const authorRe = new RegExp(`link\\s+"${esc}"`)
+  const norm = (s) => String(s || '').replace(/\s+/g, '')
+  const snippet = norm(String(content || '').replace(/@\S+/g, '')).slice(0, 8)
+  const lines = String(text || '').split('\n')
+  const hits = []
+  for (let i = 0; i < lines.length; i++) {
+    if (!authorRe.test(lines[i])) continue
+    let ref = null
+    for (let j = i; j < lines.length && j <= i + 30; j++) {
+      const m = /@e(\d+)\s+button\s+"回复"/.exec(lines[j])
+      if (m) { ref = `@e${m[1]}`; break }
+      // 遇到下一位评论者的头像行，说明这条评论块结束
+      if (j > i + 2 && /link "User avatar"/.test(lines[j])) break
+    }
+    if (!ref) continue
+    const block = norm(lines.slice(Math.max(0, i - 4), Math.min(lines.length, i + 14)).join(''))
+    hits.push({ ref, match: snippet ? block.includes(snippet) : true })
+  }
+  if (!hits.length) return null
+  return (hits.find(h => h.match) || hits[0]).ref
+}
+
+// 子回复模式：点击「回复」后出现的回复输入框（placeholder 以「回复 @」开头）
+function findReplyTextboxRef(text) {
+  const m = /@e(\d+)\s+textbox\s+"回复 @/.exec(text || '')
   return m ? `@e${m[1]}` : null
 }
 
@@ -267,6 +307,34 @@ export async function checkPublic(aid, rpid, botMid, needle, replyType = 1) {
   return 'unknown'
 }
 
+// ── 匿名核验子回复公开性（无 cookie；reply/reply 只返回公开可见的楼中楼）──
+// 2026-12-26 实测：API 直发的子回复在 Cookie 视角 state=17（仅自己可见），匿名 reply/reply 返回 0 条；
+// 浏览器模拟发出的子回复应能被匿名 reply/reply 查到。
+export async function checkPublicChild(aid, root, rpid, botMid, needle) {
+  const headers = { 'user-agent': UA, referer: 'https://www.bilibili.com/' }
+  let reachable = false
+  const rpidStr = String(rpid || '')
+  const needleStr = String(needle || '').slice(0, 6)
+  for (let p = 1; p <= 4; p++) {
+    try {
+      const res = await fetch(`https://api.bilibili.com/x/v2/reply/reply?type=1&oid=${aid}&root=${root}&pn=${p}&ps=20`, { headers })
+      const t = await res.text()
+      if (t.trimStart().startsWith('<')) break
+      const j = JSON.parse(t)
+      if (j.code !== 0) break
+      reachable = true
+      const list = j.data?.replies || []
+      for (const x of list) {
+        if (rpidStr && String(x.rpid) === rpidStr) return 'visible'
+        if (botMid && String(x.member?.mid || x.mid) === String(botMid) && needleStr && String(x.content?.message || '').includes(needleStr)) return 'visible'
+      }
+      if (list.length < 20) break
+    } catch { break }
+    await sleep(300)
+  }
+  return reachable ? 'shadow' : 'unknown'
+}
+
 /**
  * 把 Edge 窗口真正激活到前台。
  * 背景（2026-12-14 实测）：窗口被遮挡或不在前台时，Chromium 把页面判为 hidden，
@@ -374,7 +442,7 @@ function focusEdgeWindow(titleSub) {
  * 用浏览器发一条评论（全自动，真实鼠标事件）。
  * @returns {Promise<{code:number,out:string,rpid:string}>}
  */
-export async function sendCommentViaBrowser({ bskPath, scope, bvid, aid, message, botMid, dryRun = false, watch = {}, onEvent = null, url: urlOverride = '', replyType = 1 }) {
+export async function sendCommentViaBrowser({ bskPath, scope, bvid, aid, message, botMid, dryRun = false, watch = {}, onEvent = null, url: urlOverride = '', replyType = 1, root = '', parent = '', targetAuthor = '', targetContent = '' }) {
   const lines = []
   const log = (s) => { lines.push(s) }
   // bsk 的人工协作：有人在同一个标签页上操作时，Agent 的输入会被挂起（页面浮条显示「现在由你操作」）
@@ -389,7 +457,12 @@ export async function sendCommentViaBrowser({ bskPath, scope, bvid, aid, message
 
   const edgeId = findEdgeBrowser(bskPath)
   if (!edgeId) {
-    log('browser-offline: 无已连接的 Edge 浏览器')
+    let why = ''
+    try {
+      const r = runBsk(bskPath, ['status', '--json'], { timeoutMs: 15_000 })
+      why = String(r.stderr || r.stdout || r.error || '').replace(/\s+/g, ' ').slice(0, 160)
+    } catch {}
+    log(`browser-offline: 无已连接的 Edge 浏览器${why ? `（bsk status: ${why}）` : ''}`)
     return { code: 12, out: lines.join('\n'), rpid: '' }
   }
   // 独立 scope，避免复用控制上下文已过期的旧会话
@@ -456,6 +529,62 @@ export async function sendCommentViaBrowser({ bskPath, scope, bvid, aid, message
   evalU(bskPath, sc, `(()=>{const h=document.querySelector('bili-comments');if(h)h.scrollIntoView({block:'center'});else window.scrollTo(0,Math.floor(window.innerHeight*0.75));return true})()`)
   await sleep(2000)
 
+  // 子回复模式（root+parent）：先点目标评论的「回复」→ 回复框出现后再填文案
+  const isChildReply = !!(root && parent)
+  if (isChildReply) {
+    let replyBtn = null
+    for (let i = 0; i < 8; i++) {
+      replyBtn = findCommentReplyButtonRef(snapshotText(bskPath, sc), { author: targetAuthor, content: targetContent })
+      if (replyBtn) break
+      const v2 = readVis()
+      if (v2 !== 'visible') {
+        log(`browser-visibility-drop: ${v2} → 重新激活窗口`)
+        log(`browser-focus2: ${focusEdgeWindow(pageTitle().slice(0, 40))}`)
+        await sleep(2500)
+      }
+      evalU(bskPath, sc, `(()=>{const h=document.querySelector('bili-comments');if(h)h.scrollIntoView({block:'center'});return true})()`)
+      await sleep(3000)
+    }
+    if (!replyBtn) {
+      log(`browser-reply-target-not-found: 没找到 ${targetAuthor || '目标'} 的评论（root=${root}，vis=${readVis()}）`)
+      return { code: 12, out: lines.join('\n'), rpid: '' }
+    }
+    log(`browser-reply-target: ${targetAuthor || ''} 回复按钮 ${replyBtn}`)
+    const rc = clickRef(bskPath, sc, replyBtn)
+    if (rc.code !== 0) {
+      log(`browser-click-reply-btn-fail(code=${rc.code}): ${(rc.stderr || rc.stdout).slice(0, 120).replace(/\n/g, ' ')}${holdHint(rc)}`)
+      return { code: 12, out: lines.join('\n'), rpid: '' }
+    }
+    await sleep(1500)
+    let replyBox = null
+    for (let i = 0; i < 6; i++) {
+      replyBox = findReplyTextboxRef(snapshotText(bskPath, sc))
+      if (replyBox) break
+      await sleep(1200)
+    }
+    if (!replyBox) {
+      log(`browser-reply-box-not-found: 点击回复后没出现回复框（vis=${readVis()}）`)
+      return { code: 12, out: lines.join('\n'), rpid: '' }
+    }
+    log(`browser-reply-box: ${replyBox}`)
+    emit('box', `回复框 ${replyBox}`)
+    const ck = clickRef(bskPath, sc, replyBox)
+    if (ck.code !== 0) {
+      log(`browser-click-textbox-fail(code=${ck.code}): ${(ck.stderr || ck.stdout).slice(0, 120).replace(/\n/g, ' ')}${holdHint(ck)}`)
+      return { code: 12, out: lines.join('\n'), rpid: '' }
+    }
+    emit('activate', '回复框已激活')
+    await sleep(1500)
+    const fillTarget2 = findReplyTextboxRef(snapshotText(bskPath, sc)) || replyBox
+    const fl2 = fillRef(bskPath, sc, fillTarget2, message)
+    if (fl2.code !== 0) {
+      log(`browser-fill-fail(code=${fl2.code}): ${(fl2.stderr || fl2.stdout).slice(0, 120).replace(/\n/g, ' ')}${holdHint(fl2)}`)
+      return { code: 12, out: lines.join('\n'), rpid: '' }
+    }
+    log('browser-fill: ok')
+    emit('fill', '文案已填入')
+    await sleep(1200)
+  } else {
   // 定位评论输入框（可见窗口下评论区自然加载）
   let textboxRef = null
   for (let i = 0; i < 8; i++) {
@@ -497,6 +626,7 @@ export async function sendCommentViaBrowser({ bskPath, scope, bvid, aid, message
   log('browser-fill: ok')
   emit('fill', '文案已填入')
   await sleep(1200)
+  }
 
   // 找发布按钮（编辑态激活后应出现）并真实点击，只点一次
   let pubRef = null
@@ -545,7 +675,9 @@ export async function sendCommentViaBrowser({ bskPath, scope, bvid, aid, message
   const verifyStart = Date.now()
   for (;;) {
     verifyAttempt++
-    status = await checkPublic(aid, rpid, botMid, message, replyType)
+    status = isChildReply
+      ? await checkPublicChild(aid, root, rpid, botMid, message)
+      : await checkPublic(aid, rpid, botMid, message, replyType)
     const elapsed = Date.now() - verifyStart
     log(`[state-check] attempt=${verifyAttempt} anonymous=${status} elapsed=${Math.round(elapsed / 1000)}s`)
     if (status === 'visible') break
@@ -560,7 +692,7 @@ export async function sendCommentViaBrowser({ bskPath, scope, bvid, aid, message
   else if (status === 'shadow') code = 7
   else code = 9
 
-  const outParts = [`code=${code}`, `rpid=${rpid || ''}`, `transport=browser`, `[state-check] state=${status}`, ...lines]
+  const outParts = [`code=${code}`, `rpid=${rpid || ''}`, ...(isChildReply ? [`root=${root}`] : []), `transport=browser`, `[state-check] state=${status}`, ...lines]
   return { code, out: outParts.join('\n'), rpid }
   } finally {
     // 发完评论（无论成功/失败/干跑）都停播并关闭视频窗口，避免视频留在后台继续播
