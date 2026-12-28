@@ -428,7 +428,7 @@ AI-for-bilibili/
 ├── font/                         # 图标字体
 ├── ecosystem.config.cjs          # PM2 配置（cwd 用 __dirname 自动适配）
 ├── .gitignore                    # 已排除凭据/运行时数据/node_modules
-├── package.json                  # 版本号（v0.10.8）
+├── package.json                  # 版本号（v0.10.9）
 ├── LICENSE                       # MIT
 └── README.md
 ```
@@ -524,6 +524,12 @@ src/follow-await.mjs
 | 删品牌 | 删 `logo/` PNG + 删 `app.brand.js` 里的那行 | 刷新浏览器 |
 
 ---
+
+## 📚 v0.10.9 更新日志
+
+| 改动 | 文件 | 说明 |
+|------|------|------|
+| 🔇 模拟播放强制静音 | bsk-comment.mjs | 开页即 muted+volume=0，并挂 250ms 定时器兜底；播放/恢复时持续强制静音，不影响主人用电脑 |
 
 ## 📚 v0.10.8 更新日志
 

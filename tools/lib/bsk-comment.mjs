@@ -184,6 +184,15 @@ function stopAndCloseVideo(bskPath, scope) {
   } catch {}
 }
 
+// 静音保底（2026-12-28 主人要求：模拟播放必须静音，不能影响他用电脑）：
+// 立刻把所有 video 设为 muted + 音量 0，并挂一个 250ms 定时器兜底，
+// 防止 B 站播放器重建 video 元素 / 切集后恢复出声。
+function muteAllVideos(bskPath, scope) {
+  try {
+    evalU(bskPath, scope, `(()=>{const f=()=>{document.querySelectorAll('video').forEach(x=>{try{if(!x.muted)x.muted=true;if(x.volume!==0)x.volume=0}catch(e){}})};f();if(!window.__bskMuteTimer)window.__bskMuteTimer=setInterval(f,250);return true})()`)
+  } catch {}
+}
+
 // 完整播放：1.25x 静音真播，轮询到 95%/ended 算看完，软上限防超长死等。
 // 2026-12-12 实测：窗口最小化 120s 内视频仍稳定 1.25x 播放，最小化不影响观看；
 // 真正受影响的是「评论区懒加载」——页面 hidden 时不会加载，见下方可见性修复。
@@ -197,21 +206,24 @@ export async function watchVideoFull(bskPath, scope, { rate = 1.25, maxMs = 20 *
   }
   if (!v) return { ok: false, error: 'video-not-found', watchedSec: 0 }
   const dur = Number(v.dur) || 0
-  // 设静音 + 倍速 + 真播（evaluate 写入 video 属性已验证生效）
-  evalValue(bskPath, scope, `(()=>{const x=document.querySelector('video');if(x){x.muted=true;x.playbackRate=${rate};x.play().catch(()=>{})}return true})()`)
+  // 静音兜底 + 设静音/音量0 + 倍速 + 真播（evaluate 写入 video 属性已验证生效）
+  muteAllVideos(bskPath, scope)
+  evalValue(bskPath, scope, `(()=>{const x=document.querySelector('video');if(x){x.muted=true;x.volume=0;x.playbackRate=${rate};x.play().catch(()=>{})}return true})()`)
   const start = Date.now()
   let lastCt = Number(v.ct) || 0
   let lastDur = dur
   while (Date.now() - start < maxMs) {
     await sleep(3000)
-    const s = evalValue(bskPath, scope, `(()=>{const x=document.querySelector('video');if(!x)return null;return {ct:x.currentTime||0,dur:x.duration||0,ended:x.ended,paused:x.paused,muted:x.muted,rate:x.playbackRate}})()`)
+    const s = evalValue(bskPath, scope, `(()=>{const x=document.querySelector('video');if(!x)return null;return {ct:x.currentTime||0,dur:x.duration||0,ended:x.ended,paused:x.paused,muted:x.muted,volume:x.volume,rate:x.playbackRate}})()`)
     if (!s) return { ok: false, error: 'video-gone', watchedSec: Math.round(lastCt) }
     const ct = Number(s.ct) || 0
     const d = Number(s.dur) || lastDur || dur
     if (d > 0) lastDur = d
+    // 播放器重建元素/恢复音量时立刻重新静音
+    if (!s.muted || Number(s.volume) > 0) muteAllVideos(bskPath, scope)
     // 卡住/暂停恢复（窗口切后台或被其他逻辑暂停时，重新拉起）
     if (s.paused || ct <= lastCt) {
-      evalValue(bskPath, scope, `(()=>{const x=document.querySelector('video');if(x){x.muted=true;x.playbackRate=${rate};x.play().catch(()=>{})}return true})()`)
+      evalValue(bskPath, scope, `(()=>{const x=document.querySelector('video');if(x){x.muted=true;x.volume=0;x.playbackRate=${rate};x.play().catch(()=>{})}return true})()`)
     }
     lastCt = ct
     if (s.ended || (d > 0 && ct / d >= targetRatio)) {
@@ -477,6 +489,8 @@ export async function sendCommentViaBrowser({ bskPath, scope, bvid, aid, message
     return { code: 12, out: lines.join('\n'), rpid: '' }
   }
   log(`browser-open: ${url} (edge=${edgeId}, scope=${sc})`)
+  // 开页就立刻静音（不等 watch 阶段），避免视频页自动播放时先出声
+  muteAllVideos(bskPath, sc)
 
   // 页面必须是 visible，评论区才会懒加载；被遮挡/不在前台时 Chromium 会判 hidden
   const readVis = () => String(evalU(bskPath, sc, 'document.visibilityState').stdout || '').trim() || 'unknown'
