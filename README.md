@@ -428,7 +428,7 @@ AI-for-bilibili/
 ├── font/                         # 图标字体
 ├── ecosystem.config.cjs          # PM2 配置（cwd 用 __dirname 自动适配）
 ├── .gitignore                    # 已排除凭据/运行时数据/node_modules
-├── package.json                  # 版本号（v0.10.7）
+├── package.json                  # 版本号（v0.10.8）
 ├── LICENSE                       # MIT
 └── README.md
 ```
@@ -524,6 +524,15 @@ src/follow-await.mjs
 | 删品牌 | 删 `logo/` PNG + 删 `app.brand.js` 里的那行 | 刷新浏览器 |
 
 ---
+
+## 📚 v0.10.8 更新日志
+
+| 改动 | 文件 | 说明 |
+|------|------|------|
+| ⏱️ 评论节奏可配置 | follow-await.mjs | `commentIntervalMin`（10 分钟/条）+ `commentStartDate`（2026-12-29 起），到点即醒对齐节奏 |
+| 🎯 全面出击多关键词 | follow-await.mjs / watch.mjs | 37 个泛兴趣关键词轮换，按发布时间搜第 2~3 页，优先 8 分钟内短视频；避开抢首评与旧视频 |
+| 🚫 敏感话题过滤 | follow-await.mjs | 标题/UP 名命中政治、军事、国际、灾难、医疗、金融、宗教、性别对立、擦边/带货/广告直接跳过 |
+| 🗣️ 评论语气轮换 | follow-await.mjs | AI 短评 6 种语气随机 + 禁止敏感话题，保持「先看视频再评论」浏览器模拟手动 |
 
 ## 📚 v0.10.7 更新日志
 

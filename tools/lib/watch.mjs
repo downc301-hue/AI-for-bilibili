@@ -177,9 +177,15 @@ export async function watchVideo({ bvid, aid, cid, minSec = 30, maxSec = 90, lab
  * 搜索视频（WBI 签名），返回统一结构
  * @param {string} keyword
  * @param {number} page
- * @returns {Promise<Array<{bvid:string,aid:string,title:string,upMid:number,upName:string,play:number,pubTs:number}>>}
+ * @returns {Promise<Array<{bvid:string,aid:string,title:string,upMid:number,upName:string,play:number,pubTs:number,durationSec:number}>>}
  */
-export async function searchVideos(keyword, page = 1) {
+function parseDurationSec(s) {
+  const parts = String(s || '').split(':').map(Number)
+  if (!parts.length || parts.some(n => !Number.isFinite(n))) return 0
+  return parts.reduce((acc, n) => acc * 60 + n, 0)
+}
+
+export async function searchVideos(keyword, page = 1, order = '') {
   const kw = String(keyword || '').trim()
   if (!kw) return []
   let creds
@@ -188,6 +194,7 @@ export async function searchVideos(keyword, page = 1) {
   try {
     const mixin = await getWbiMixin(creds, cookie)
     const params = { search_type: 'video', keyword: kw, page: String(page), page_size: '20' }
+    if (order) params.order = order
     let url
     if (mixin) {
       const { query, w_rid } = wbiQuery(params, mixin)
@@ -210,6 +217,7 @@ export async function searchVideos(keyword, page = 1) {
         upName: v.author || '',
         play: Number(v.play || 0),
         pubTs: Number(v.pubdate || v.senddate || 0),
+        durationSec: parseDurationSec(v.duration),
       }))
   } catch { return [] }
 }

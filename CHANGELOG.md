@@ -1,5 +1,29 @@
 # CHANGELOG
 
+## v0.10.8 — 2026-12-28
+
+### 全面出击：节奏评论可配置为每 10 分钟一条，多关键词 + 短视频优先 + 敏感话题过滤
+
+主人定：从 2026-12-29 起全面出击，按每 10 分钟发一条评论的节奏，继续走浏览器模拟手动（先看视频再评论），不动敏感话题。
+
+**改动**
+- `src/follow-await.mjs`：
+  - 评论间隔改为现读 `follow-config.json` 的 `commentIntervalMin`（默认 20，下限 3 分钟）；新增 `commentStartDate` 开始日期闸门（未到日期不发节奏评论）
+  - 多关键词轮换搜索（`commentSearchKeywords`，结果缓存 5 分钟）；按发布时间搜第 2~3 页（约 30~90 分钟前发布，避开抢首评）；只保留发布 15 分钟~7 天内的视频
+  - 敏感话题过滤 `SENSITIVE_TITLE_RE`：标题/UP 名命中政治、军事、国际、灾难、医疗、金融、宗教、民族、性别对立、擦边/带货/广告等直接跳过
+  - 选片优先 8 分钟以内短视频（`commentMaxDurationSec`），保证 1.25x 看完 + 发评核验能贴合 10 分钟节奏
+  - AI 短评增加 6 种语气轮换与敏感话题禁止项
+  - 主循环睡眠对齐：发完一条后按「上次评论时间 + 间隔」到点即醒，避免 5 分钟轮询把节奏拖成 12~15 分钟
+- `tools/lib/watch.mjs`：`searchVideos` 支持 `order` 参数（如 `pubdate`），返回值新增 `durationSec`
+
+**配置（~/.doubao-bot/follow-config.json）**
+- `commentStartDate: "2026-12-29"`
+- `commentIntervalMin: 10`
+- `commentMaxDurationSec: 480`
+- `commentSearchKeywords`: 37 个泛兴趣安全关键词（保留「凡人修仙传 二创」，扩充动画/游戏/科技/科普/美食/旅行/萌宠/手工/绘画/摄影/健身/搞笑/音乐/舞蹈/影视/运动/汽车/学习等）
+
+---
+
 ## v0.10.7 — 2026-12-26
 
 ### 主人 @ 回复改走浏览器传输层，修复「点了很久仍失败」

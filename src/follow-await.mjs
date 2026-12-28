@@ -342,9 +342,8 @@ function graduateProbeMode() {
 }
 
 // ── 正常模式的评论节奏（2026-11-08 主人定）──────────────────────────────
-// 每 10 分钟挑一条视频评论，优先度：关注更新 > 关键词匹配 > 热门。
-// 共同关注的 UP（bot 关注 = 主人也关注，因为 bot 镜像主人关注列表）允许 @ 主人。
-const COMMENT_INTERVAL_MS = 20 * 60 * 1000 // 20 分钟（2026-12-07 主人放宽：原 90 分钟）
+// 节奏间隔/开始日期从 follow-config.json 现读（commentIntervalMin / commentStartDate），
+// 改配置无需重启；未配置时默认 20 分钟。
 const LAST_COMMENT_FILE = path.join(DATA_DIR, 'last-comment-at.json')
 const COMMENTED_FILE = path.join(DATA_DIR, 'comment-processed.json')
 const commented = new Set(readJson(COMMENTED_FILE, []))
@@ -353,6 +352,14 @@ let lastCommentAt = Number(readJson(LAST_COMMENT_FILE, { ts: 0 }).ts || 0)
 function saveCommented() { writeJson(COMMENTED_FILE, [...commented].slice(-1000)) }
 function commentKey(v) { return v.type === 'article' ? `art:${v.articleId}` : `vid:${v.bvid}` }
 function touchLastComment() { lastCommentAt = Date.now(); writeJson(LAST_COMMENT_FILE, { ts: lastCommentAt }) }
+function commentIntervalMs() {
+  const min = Number(readFollowCfg().commentIntervalMin)
+  return (Number.isFinite(min) && min > 0 ? Math.max(3, min) : 20) * 60 * 1000
+}
+function commentStartDate() {
+  const s = String(readFollowCfg().commentStartDate || '').trim()
+  return /^\d{4}-\d{2}-\d{2}$/.test(s) ? s : ''
+}
 
 // ── 颜文字/@ 自调节试探（2026-11-08 主人定）────────────────────────────
 // 纯文字已恢复，但带颜文字/@ 的评论仍被风控。策略：
@@ -411,6 +418,13 @@ function hotUpFollowerLimit() {
 }
 // 官方 / 军媒 / 新闻 / 政务类账号名关键词，命中即视为热门/敏感，不评论
 const ENTERPRISE_NAME_RE = /官方|新闻|日报|电视台|军号|央视|人民日报|新华社|共青团|网警|发布|政务|卫视|广播|电台|观察|环球|澎湃|界面/i
+// 敏感话题过滤（2026-12-28 主人定：全面出击，但不动敏感话题）
+// 标题/UP名命中政治、军事、国际、社会热点、灾难、医疗、金融、宗教、性别对立等直接跳过
+const SENSITIVE_TITLE_RE = /政治|时政|党史|党政|政府|国务院|两会|选举|总统|首相|白宫|外交|国防|军事|军演|战争|战况|俄乌|乌克兰|俄罗斯|北约|巴以|以色列|巴勒斯坦|加沙|导弹|航母|战机|核武|台海|台湾|香港|新疆|西藏|南海|中美|中日|中俄|美俄|特朗普|拜登|普京|泽连斯基|疫情|新冠|疫苗|核酸|封控|抗议|示威|维权|上访|灾难|地震|洪水|台风|火灾|事故|遇难|伤亡|自杀|抑郁|犯罪|案件|凶杀|诈骗|毒品|赌博|传销|股票|股市|基金|理财|贷款|房价|楼市|通货膨胀|比特币|虚拟货币|炒币|医疗|医院|手术|癌症|偏方|宗教|基督教|佛教|伊斯兰|民族|种族|女权|男权|性别对立|擦边|色情|低俗|直播带货|带货|广告|推广|抽奖/i
+function isSensitiveTopic(v) {
+  const text = `${v?.title || ''} ${v?.upName || ''}`
+  return SENSITIVE_TITLE_RE.test(text)
+}
 const followerCache = new Map() // mid -> { follower: number|null, at: number }
 async function fetchUpFollower(mid) {
   const k = String(mid)
@@ -434,13 +448,34 @@ async function isHotUp(v) {
   return follower >= hotUpFollowerLimit()
 }
 // 只通过关键词搜索拉取可评论候选（带 upMid，用于查粉丝数）
+// 2026-12-28：支持多关键词轮换（每轮随机抽几个词，按发布时间搜第 2~3 页，结果缓存 5 分钟），
+// 过滤敏感话题；优先攒够 8 条 8 分钟以内的短视频，保证 10 分钟节奏跑得动
+const commentSearchCache = new Map() // kw -> { at, list }
 async function fetchCommentSearchCandidates() {
-  const kws = commentSearchKeywords()
+  const cfg = readFollowCfg()
+  const maxDur = Number(cfg.commentMaxDurationSec) || 480
+  const nowSec = Math.floor(Date.now() / 1000)
+  const kws = commentSearchKeywords().slice().sort(() => Math.random() - 0.5)
   const out = []
+  const seen = new Set()
+  let searched = 0
+  const shortCount = () => out.filter(v => v.durationSec > 0 && v.durationSec <= maxDur).length
   for (const kw of kws) {
-    const list = await searchVideos(kw, 1).catch(e => { console.log(`   [paced] search err(${kw}): ${e.message}`); return [] })
+    let list = null
+    const hit = commentSearchCache.get(kw)
+    if (hit && Date.now() - hit.at < 5 * 60 * 1000) list = hit.list
+    else {
+      // 按发布时间搜第 2~3 页（约 30~90 分钟前发布），避开刚发几分钟的「抢首评」观感
+      const page = 2 + Math.floor(Math.random() * 2)
+      list = await searchVideos(kw, page, 'pubdate').catch(e => { console.log(`   [paced] search err(${kw}): ${e.message}`); return [] })
+      commentSearchCache.set(kw, { at: Date.now(), list })
+      searched++
+      await new Promise(r => setTimeout(r, 600 + Math.random() * 600))
+    }
     for (const v of list) {
-      if (v?.bvid) out.push({
+      if (!v?.bvid || seen.has(v.bvid)) continue
+      seen.add(v.bvid)
+      const item = {
         type: 'video',
         bvid: v.bvid,
         aid: String(v.aid || ''),
@@ -449,10 +484,20 @@ async function fetchCommentSearchCandidates() {
         upName: v.upName || '',
         pubTs: v.pubTs || 0,
         play: v.play || 0,
+        durationSec: Number(v.durationSec || 0),
         keyword: kw,
-      })
+      }
+      if (OWNER_MID && String(item.upMid) === OWNER_MID) continue
+      if (commented.has(commentKey(item))) continue
+      if (isSensitiveTopic(item)) continue
+      if (item.pubTs > 0) {
+        const age = nowSec - item.pubTs
+        if (age < 15 * 60 || age > 7 * 24 * 3600) continue  // 太新（<15分钟）或太旧（>7天）都不要
+      }
+      out.push(item)
     }
-    await new Promise(r => setTimeout(r, 600 + Math.random() * 600))
+    if (shortCount() >= 8 && searched >= 2) break
+    if (searched >= 6) break
   }
   return out
 }
@@ -466,19 +511,20 @@ function hotCommentedToday() {
 }
 function markHotCommentedToday() { writeJson(HOT_COMMENT_FILE, { date: bjDateStr(), done: true, ts: Date.now() }) }
 
-// 评论选片：只评「关键词搜索」结果里的视频，官方/军媒/新闻永远跳过；
+// 评论选片：只评「关键词搜索」结果里的视频，官方/军媒/新闻/敏感话题永远跳过；
 // 普通 UP 直接可评；高粉 UP（>= 阈值）算热门，每日最多 1 条试探。
+// 优先挑 8 分钟以内的短视频（1.25x 看完 + 发评核验约 8 分钟，能贴合 10 分钟节奏）。
 // 主人视频不在此评论（由 runOwnerSelfCheck 每日统一处理）
 async function pickCommentTarget(followItems) {
-  const notOwner = v => !OWNER_MID || String(v.upMid) !== OWNER_MID
   const cands = await fetchCommentSearchCandidates()
-  const pool = cands
-    .filter(v => v.type === 'video' && notOwner(v) && !commented.has(commentKey(v)))
+  const maxDur = Number(readFollowCfg().commentMaxDurationSec) || 480
   // 打乱顺序，避免每次都凑到搜索结果最顶部那条
-  const shuffled = pool.slice().sort(() => Math.random() - 0.5)
-  const limit = Math.min(shuffled.length, 8)
+  const shuffled = cands.slice().sort(() => Math.random() - 0.5)
+  const isShort = v => v.durationSec > 0 && v.durationSec <= maxDur
+  const pool = [...shuffled.filter(isShort), ...shuffled.filter(v => !isShort(v))]
+  const limit = Math.min(pool.length, 8)
   for (let i = 0; i < limit; i++) {
-    const v = shuffled[i]
+    const v = pool[i]
     // 官方/军媒/新闻/政务：内容敏感，永远跳过（不做热门试探）
     if (ENTERPRISE_NAME_RE.test(String(v.upName || ''))) {
       console.log(`   [paced] 跳过官方/敏感 UP：${v.upName || '?'}（关键词:${v.keyword}）`)
@@ -496,7 +542,7 @@ async function pickCommentTarget(followItems) {
       markHotCommentedToday()
       return { video: v, source: 'search-hot' }
     }
-    return { video: v, source: 'search' }
+    return { video: v, source: isShort(v) ? 'search-short' : 'search' }
   }
   console.log(`   [paced] 搜索结果里没有合适目标（候选 ${pool.length}）`)
   return null
@@ -512,7 +558,9 @@ async function pacedComment(followItems) {
   }
   if (probeModeOn()) return          // 探针模式不跑节奏评论
   if (!canComment(aid)) return
-  if (Date.now() - lastCommentAt < COMMENT_INTERVAL_MS) return
+  const startDate = commentStartDate()
+  if (startDate && bjDate() < startDate) return   // 尚未到开始日期（如明天才全面出击）
+  if (Date.now() - lastCommentAt < commentIntervalMs()) return
 
   const target = await pickCommentTarget(followItems)
   if (!target) { console.log(`   [paced] 暂无合适目标（搜索结果里没有非热门 UP 可评视频）`); return }
@@ -804,11 +852,24 @@ async function generateAIComment(title, isOwner = false, plain = false, canAtOwn
   const styleLine = plain
     ? '- 句尾不要任何颜文字、emoji、括号表情或特殊符号，只写普通文字'
     : '- 句尾可带一个常见颜文字（（⌒▽⌒）（≧∇≦）（´･ω･`）任选一个，全角括号款）'
+  // 各种评论风格轮换（2026-12-28 主人定：模拟手动发布各种评论）
+  const STYLE_POOL = [
+    '看完后的第一感受，口语化吐槽或感叹',
+    '抓住视频里的一个小细节夸一夸',
+    '像弹幕一样随口接一句梗，轻松调侃',
+    '带点好奇心的提问或感慨',
+    '真诚分享自己的相似经历或共鸣',
+    '像安利给路人的语气，简短推荐',
+  ]
+  const styleHint = STYLE_POOL[Math.floor(Math.random() * STYLE_POOL.length)]
   const sys = `你是 B 站普通观众，看完视频随手写一条 20-50 字的短评。
 - 紧扣视频标题，像真人随口一说，可以带点小情绪或小个性
+- 这次的语气：${styleHint}
 - ${atInstruction}
 ${styleLine}
 - 禁止：换行、markdown、双引号、"前排/占位/沙发"这类灌水词、通用夸奖套话
+- 禁止涉及：政治、军事、国际关系、历史、灾难事故、医疗、金融投资、宗教、民族、性别对立等敏感话题
+- 不要营销号口吻，不要重复固定句式
 只输出评论正文，不要任何解释。`
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
@@ -889,10 +950,11 @@ async function commentArticle(video) {
   // 专栏评论目前只有 self-check 会触发（≤3 篇/天），节流靠外层冷却；
   // 这里只保证不跟上一条评论挤在一起：间隔不够就短期等一下，不直接丢
   // （一旦被标记 processed，跳过的评论就永远补不上了）
-  const gap = COMMENT_INTERVAL_MS - (Date.now() - lastCommentAt)
+  const intervalMs = commentIntervalMs()
+  const gap = intervalMs - (Date.now() - lastCommentAt)
   if (gap > 0) {
     const waitMs = Math.min(gap, 180_000)
-    console.log(`   [art-comment] 距上次评论不足 ${Math.round(COMMENT_INTERVAL_MS / 60000)}min，先等 ${Math.round(waitMs / 1000)}s`)
+    console.log(`   [art-comment] 距上次评论不足 ${Math.round(intervalMs / 60000)}min，先等 ${Math.round(waitMs / 1000)}s`)
     await new Promise(s => setTimeout(s, waitMs))
   }
   const title = video.title || ''
@@ -2061,11 +2123,18 @@ for (;;) {
       }
     }
 
-    // 每轮都尝试节奏评论（内部有 10 分钟节流 + 探针模式跳过 + 熔断跳过）
+    // 每轮都尝试节奏评论（内部有间隔节流 + 探针模式跳过 + 熔断跳过）
     try { await pacedComment(fresh.length ? fresh : []) } catch (e) { console.log(`   [paced] err: ${e.message}`) }
   } catch (e) {
     console.log(`  [${rounds}] poll failed: ${e.message} (continue)`)
   }
 
-  await new Promise(s => setTimeout(s, INTERVAL * 1000))
+  // 节奏评论到点就醒：刚发完一条时按「上次评论时间 + 间隔」精确对齐下一轮，
+  // 避免 5 分钟轮询把 10 分钟节奏拖成 12~15 分钟
+  let sleepMs = INTERVAL * 1000
+  if (!NO_COMMENT && !probeModeOn() && lastCommentAt > 0) {
+    const dueIn = lastCommentAt + commentIntervalMs() - Date.now()
+    if (dueIn > 0 && dueIn < sleepMs) sleepMs = Math.max(10_000, dueIn)
+  }
+  await new Promise(s => setTimeout(s, sleepMs))
 }
