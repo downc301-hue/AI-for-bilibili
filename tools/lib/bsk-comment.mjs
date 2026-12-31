@@ -212,9 +212,10 @@ export async function watchVideoFull(bskPath, scope, { rate = 1.25, maxMs = 20 *
   const start = Date.now()
   let lastCt = Number(v.ct) || 0
   let lastDur = dur
+  let hiddenSince = 0
   while (Date.now() - start < maxMs) {
     await sleep(3000)
-    const s = evalValue(bskPath, scope, `(()=>{const x=document.querySelector('video');if(!x)return null;return {ct:x.currentTime||0,dur:x.duration||0,ended:x.ended,paused:x.paused,muted:x.muted,volume:x.volume,rate:x.playbackRate}})()`)
+    const s = evalValue(bskPath, scope, `(()=>{const x=document.querySelector('video');if(!x)return null;return {ct:x.currentTime||0,dur:x.duration||0,ended:x.ended,paused:x.paused,muted:x.muted,volume:x.volume,rate:x.playbackRate,hidden:document.visibilityState==='hidden'}})()`)
     if (!s) return { ok: false, error: 'video-gone', watchedSec: Math.round(lastCt) }
     const ct = Number(s.ct) || 0
     const d = Number(s.dur) || lastDur || dur
@@ -229,6 +230,14 @@ export async function watchVideoFull(bskPath, scope, { rate = 1.25, maxMs = 20 *
     if (s.ended || (d > 0 && ct / d >= targetRatio)) {
       return { ok: true, watchedSec: Math.round(ct), duration: Math.round(d), ended: !!s.ended }
     }
+    // 页面持续 hidden（窗口被遮挡/最小化/锁屏）：视频和评论区都会停摆，别硬等 60 秒
+    if (s.hidden) {
+      if (!hiddenSince) hiddenSince = Date.now()
+      else if (Date.now() - hiddenSince >= 6000) {
+        evalValue(bskPath, scope, `(()=>{const x=document.querySelector('video');if(x)try{x.pause()}catch(e){}return true})()`)
+        return { ok: false, error: 'page-hidden', watchedSec: Math.round(ct), duration: Math.round(lastDur) }
+      }
+    } else hiddenSince = 0
     // 2026-12-20 实测：页面 hidden/播放器没起来时 currentTime 一直是 0、duration 也读不到，
     // 死等软上限（20 分钟）只会拖慢整条评论。60 秒完全没开始播放就提前放弃观看。
     if (Date.now() - start > 60_000 && ct <= 0.5) {
@@ -492,6 +501,7 @@ export async function sendCommentViaBrowser({ bskPath, scope, bvid, aid, message
   // 开页就立刻静音（不等 watch 阶段），避免视频页自动播放时先出声
   muteAllVideos(bskPath, sc)
 
+  try {
   // 页面必须是 visible，评论区才会懒加载；被遮挡/不在前台时 Chromium 会判 hidden
   const readVis = () => String(evalU(bskPath, sc, 'document.visibilityState').stdout || '').trim() || 'unknown'
   const pageTitle = () => String(evalValue(bskPath, sc, 'JSON.stringify(document.title)') || '')
@@ -500,8 +510,10 @@ export async function sendCommentViaBrowser({ bskPath, scope, bvid, aid, message
     log(`browser-visibility: ${vis} → 尝试激活 Edge 窗口`)
     const fr = focusEdgeWindow(pageTitle().slice(0, 40))
     log(`browser-focus: ${fr}`)
-    // 激活后 Chromium 重算可见性有延迟（实测 1~3s），轮询 8 秒别急着下结论
-    for (let i = 0; i < 8 && vis !== 'visible'; i++) { await sleep(1000); vis = readVis() }
+    // 激活后 Chromium 重算可见性有延迟（实测 1~3s），轮询 8 秒；窗口都没找到（NOTFOUND，
+    // 服务以 SYSTEM 跑在 session 0 看不到用户桌面窗口）就别白等，1 秒复读一次即可
+    const waitAfterFocus = /NOTFOUND/i.test(fr) ? 1 : 8
+    for (let i = 0; i < waitAfterFocus && vis !== 'visible'; i++) { await sleep(1000); vis = readVis() }
     log(`browser-visibility-after-focus: ${vis}`)
     // 仍不可见：把本会话的标签页真正切到前台（bsk open 常把新标签开成后台页 → 页面 hidden）
     if (vis !== 'visible') {
@@ -519,20 +531,33 @@ export async function sendCommentViaBrowser({ bskPath, scope, bvid, aid, message
     }
     // 兜底再激活一次（窗口被别的窗口完全盖住时，第一次点击可能被前台锁吃掉）
     if (vis !== 'visible') {
-      log(`browser-focus-retry: ${focusEdgeWindow(pageTitle().slice(0, 40))}`)
-      for (let i = 0; i < 6 && vis !== 'visible'; i++) { await sleep(1000); vis = readVis() }
+      const fr2 = focusEdgeWindow(pageTitle().slice(0, 40))
+      log(`browser-focus-retry: ${fr2}`)
+      const waitRetry = /NOTFOUND/i.test(fr2) ? 1 : 6
+      for (let i = 0; i < waitRetry && vis !== 'visible'; i++) { await sleep(1000); vis = readVis() }
       log(`browser-visibility-after-retry: ${vis}`)
     }
   }
   emit('visibility', vis)
-  if (vis !== 'visible') log('browser-visibility-warn: 页面可见性仍为 hidden（评论区可能不加载；若下方能定位到 textbox 则无影响）')
+  // 2026-12-31 优化：页面 hidden 时评论区/播放器都不会正常加载，硬看 60 秒 + 反复重试评论框
+  // 只会白耗 2 分钟还占掉一轮节奏 → 直接跳过不硬试，上层撤销占位并 3 分钟后重试。
+  if (vis === 'hidden') {
+    log('browser-hidden-skip: 页面处于 hidden（Edge 不在前台/被遮挡或锁屏），不硬试，本次未发布')
+    return { code: 12, out: lines.join('\n'), rpid: '' }
+  }
+  if (vis !== 'visible') log(`browser-visibility-warn: 页面可见性未确认（${vis}），继续尝试`)
 
-  try {
   // 完整播放完再评论（1.25x 静音真播；95%/ended 算看完；软上限 20min 防超长死等）
   if (wOpt.enabled) {
     const w = await watchVideoFull(bskPath, sc, wOpt)
     if (w.ok) log(`browser-watch: 播放完成 ${w.watchedSec}/${w.duration}s${w.ended ? ' (ended)' : w.timedOut ? ' (软上限停止)' : ''}`)
     else log(`browser-watch: 播放未完成（${w.error}），继续评论`)
+    // 观看途中页面变 hidden：播放器/评论区都会被挂起，不硬试，直接跳过
+    if (!w.ok && w.error === 'page-hidden') {
+      emit('watch', `观看 ${w.watchedSec || 0}/${w.duration || 0}s`, { watchedSec: w.watchedSec || 0, duration: w.duration || 0, ended: false, timedOut: false })
+      log('browser-hidden-skip: 观看途中页面变 hidden，不硬试，本次未发布')
+      return { code: 12, out: lines.join('\n'), rpid: '' }
+    }
     emit('watch', `观看 ${w.watchedSec || 0}/${w.duration || 0}s`, {
       watchedSec: w.watchedSec || 0, duration: w.duration || 0, ended: !!w.ended, timedOut: !!w.timedOut,
     })
@@ -547,17 +572,26 @@ export async function sendCommentViaBrowser({ bskPath, scope, bvid, aid, message
   const isChildReply = !!(root && parent)
   if (isChildReply) {
     let replyBtn = null
+    let hiddenHits2 = 0
     for (let i = 0; i < 8; i++) {
       replyBtn = findCommentReplyButtonRef(snapshotText(bskPath, sc), { author: targetAuthor, content: targetContent })
       if (replyBtn) break
       const v2 = readVis()
-      if (v2 !== 'visible') {
-        log(`browser-visibility-drop: ${v2} → 重新激活窗口`)
-        log(`browser-focus2: ${focusEdgeWindow(pageTitle().slice(0, 40))}`)
-        await sleep(2500)
+      if (v2 === 'hidden') {
+        hiddenHits2++
+        if (hiddenHits2 >= 2) {
+          log('browser-hidden-skip: 寻找目标评论时页面 hidden，不硬试，本次未发布')
+          return { code: 12, out: lines.join('\n'), rpid: '' }
+        }
+        log('browser-visibility-drop: hidden → 尝试激活窗口')
+        const fr = focusEdgeWindow(pageTitle().slice(0, 40))
+        log(`browser-focus2: ${fr}`)
+        if (!/NOTFOUND/i.test(fr)) await sleep(2000)
+      } else if (v2 !== 'visible') {
+        log(`browser-visibility-drop: ${v2} → 继续等待评论区`)
       }
       evalU(bskPath, sc, `(()=>{const h=document.querySelector('bili-comments');if(h)h.scrollIntoView({block:'center'});return true})()`)
-      await sleep(3000)
+      await sleep(2000)
     }
     if (!replyBtn) {
       log(`browser-reply-target-not-found: 没找到 ${targetAuthor || '目标'} 的评论（root=${root}，vis=${readVis()}）`)
@@ -601,18 +635,27 @@ export async function sendCommentViaBrowser({ bskPath, scope, bvid, aid, message
   } else {
   // 定位评论输入框（可见窗口下评论区自然加载）
   let textboxRef = null
+  let hiddenHits = 0
   for (let i = 0; i < 8; i++) {
     textboxRef = findCommentTextboxRef(snapshotText(bskPath, sc))
     if (textboxRef) break
-    // 页面中途又变 hidden（窗口被遮挡/最小化）→ 评论区不会加载，重新拉回前台
+    // 页面中途又变 hidden（窗口被遮挡/最小化）→ 评论区不会加载；最多试 2 次就放弃，不硬耗
     const v2 = readVis()
-    if (v2 !== 'visible') {
-      log(`browser-visibility-drop: ${v2} → 重新激活窗口`)
-      log(`browser-focus2: ${focusEdgeWindow(pageTitle().slice(0, 40))}`)
-      await sleep(2500)
+    if (v2 === 'hidden') {
+      hiddenHits++
+      if (hiddenHits >= 2) {
+        log('browser-hidden-skip: 等待评论框时页面 hidden，不硬试，本次未发布')
+        return { code: 12, out: lines.join('\n'), rpid: '' }
+      }
+      log('browser-visibility-drop: hidden → 尝试激活窗口')
+      const fr = focusEdgeWindow(pageTitle().slice(0, 40))
+      log(`browser-focus2: ${fr}`)
+      if (!/NOTFOUND/i.test(fr)) await sleep(2000)
+    } else if (v2 !== 'visible') {
+      log(`browser-visibility-drop: ${v2} → 继续等待评论区`)
     }
     evalU(bskPath, sc, `(()=>{const h=document.querySelector('bili-comments');if(h)h.scrollIntoView({block:'center'});return true})()`)
-    await sleep(3000)
+    await sleep(2000)
   }
   if (!textboxRef) {
     log(`browser-comment-box-not-found: 评论输入框未加载（vis=${readVis()}）`)
@@ -657,6 +700,11 @@ export async function sendCommentViaBrowser({ bskPath, scope, bvid, aid, message
     log(`browser-dry-run: 发布按钮已定位 ${pubRef}，编辑态激活正常，未执行发布`)
     const out = [`code=0`, `rpid=`, `transport=browser`, `dry-run=ok`, ...lines]
     return { code: 0, out: out.join('\n'), rpid: '' }
+  }
+  // 发布前最后确认一次：页面 hidden 时不点发布（避免 hidden 状态下的评论被风控吞掉）
+  if (readVis() === 'hidden') {
+    log('browser-hidden-skip: 发布前页面变 hidden，放弃发布，本次未发布')
+    return { code: 12, out: lines.join('\n'), rpid: '' }
   }
   // 发布前先发 intent：即使进程之后被超时杀掉，日记里也留下"这条评论点过发布"的痕迹
   emit('intent', message)

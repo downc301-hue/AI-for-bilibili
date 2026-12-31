@@ -1,5 +1,23 @@
 # CHANGELOG
 
+## v0.10.10 — 2026-12-31
+
+### 页面 hidden 时不硬试：快速跳过、不占 10 分钟节奏槽位
+
+问题：Edge 页面处于 hidden（窗口不在前台/被遮挡/锁屏）时，评论区不会懒加载、视频也不播；原流程仍硬看 60 秒 + 反复重试 8 轮评论框（白耗约 2 分钟），还占掉一整轮 10 分钟节奏（12-31 上午 09:07–10:09 连续 7 次空转）。
+
+**改动**
+- `tools/lib/bsk-comment.mjs`：
+  - 开页激活窗口失败且 `visibilityState === 'hidden'` → 直接 `browser-hidden-skip` 返回 exit 12（不进入看视频/找评论框流程）；`focusEdgeWindow` 返回 NOTFOUND 时不再白等 8 秒，改为 1 秒复读
+  - `watchVideoFull` 轮询加入页面可见性检测：持续 hidden 6 秒即停播返回 `page-hidden`，上层直接跳过
+  - 找评论框/子回复目标时若页面变 hidden：最多尝试激活 2 次，仍 hidden 即 `browser-hidden-skip` 跳过（原 8 轮重试）
+  - 点发布前最后确认可见性，hidden 时放弃发布（避免 hidden 状态下发评被风控吞）
+- `src/follow-await.mjs`：
+  - exit 12 跳过时撤销目标占位（不把未发的视频标成已评）
+  - `browser-hidden-skip` 跳过不占 10 分钟槽位：3 分钟后自动重试，页面恢复可见即可尽快补上；其它 exit 12（如浏览器离线）仍按原 10 分钟节奏
+
+---
+
 ## v0.10.9 — 2026-12-28
 
 ### 模拟播放强制静音，不影响主人正常用电脑

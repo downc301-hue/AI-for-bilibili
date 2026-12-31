@@ -428,7 +428,7 @@ AI-for-bilibili/
 ├── font/                         # 图标字体
 ├── ecosystem.config.cjs          # PM2 配置（cwd 用 __dirname 自动适配）
 ├── .gitignore                    # 已排除凭据/运行时数据/node_modules
-├── package.json                  # 版本号（v0.10.9）
+├── package.json                  # 版本号（v0.10.10）
 ├── LICENSE                       # MIT
 └── README.md
 ```
@@ -524,6 +524,12 @@ src/follow-await.mjs
 | 删品牌 | 删 `logo/` PNG + 删 `app.brand.js` 里的那行 | 刷新浏览器 |
 
 ---
+
+## 📚 v0.10.10 更新日志
+
+| 改动 | 文件 | 说明 |
+|------|------|------|
+| ⏭️ 页面 hidden 不硬试 | bsk-comment.mjs / follow-await.mjs | hidden 时快速跳过（不硬看 60 秒/不反复重试 8 轮）；hidden 跳过不占 10 分钟槽位，3 分钟后重试；发布前 hidden 则放弃发布 |
 
 ## 📚 v0.10.9 更新日志
 

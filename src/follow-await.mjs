@@ -360,6 +360,8 @@ function commentStartDate() {
   const s = String(readFollowCfg().commentStartDate || '').trim()
   return /^\d{4}-\d{2}-\d{2}$/.test(s) ? s : ''
 }
+// 浏览器跳过（exit 12，没发出去）后的重试等待：页面 hidden/窗口不在前台时不要白占 10 分钟槽位
+const SKIP_RETRY_MS = 3 * 60 * 1000
 
 // ── 颜文字/@ 自调节试探（2026-11-08 主人定）────────────────────────────
 // 纯文字已恢复，但带颜文字/@ 的评论仍被风控。策略：
@@ -610,8 +612,16 @@ async function pacedComment(followItems) {
     console.log(`   [SKIP] 账号(${aid})未登录（Cookie 失效）→ 不计入熔断`)
     writeGuard(aid, { attempts: Math.max(0, (readGuard(aid).attempts || 0) - 1) })
   } else if (r.exitCode === 12) {
-    console.log(`   [SKIP] 浏览器传输不可用(exit=12)，跳过本次评论 → 不计入熔断`)
+    const hiddenSkip = /browser-hidden-skip/.test(r.out)
+    console.log(`   [SKIP] ${hiddenSkip ? '页面hidden，未硬试' : '浏览器传输不可用'}(exit=12)，跳过本次评论 → 不计入熔断；3 分钟后重试`)
     writeGuard(aid, { attempts: Math.max(0, (readGuard(aid).attempts || 0) - 1) })
+    // 没发出去：撤销目标占位（不标记已评）；页面 hidden 的跳过不占 10 分钟槽位，
+    // 改成 3 分钟后到期，页面可见后能尽快补上（浏览器离线等其它 exit 12 仍按原 10 分钟节奏）
+    if (commented.has(key)) { commented.delete(key); saveCommented() }
+    if (hiddenSkip) {
+      lastCommentAt = Math.max(0, Date.now() - commentIntervalMs() + SKIP_RETRY_MS)
+      writeJson(LAST_COMMENT_FILE, { ts: lastCommentAt })
+    }
   } else {
     console.log(`   [WARN] 评论可能失败/无法验证 exit=${r.exitCode} → 累计失败`)
     const g = readGuard(aid)
