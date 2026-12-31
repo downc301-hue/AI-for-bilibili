@@ -613,7 +613,7 @@ async function pacedComment(followItems) {
     writeGuard(aid, { attempts: Math.max(0, (readGuard(aid).attempts || 0) - 1) })
   } else if (r.exitCode === 12) {
     const hiddenSkip = /browser-hidden-skip/.test(r.out)
-    console.log(`   [SKIP] ${hiddenSkip ? '页面hidden，未硬试' : '浏览器传输不可用'}(exit=12)，跳过本次评论 → 不计入熔断；3 分钟后重试`)
+    console.log(`   [SKIP] ${hiddenSkip ? '页面hidden，未硬试（3 分钟后重试）' : '浏览器传输不可用'}(exit=12)，跳过本次评论 → 不计入熔断`)
     writeGuard(aid, { attempts: Math.max(0, (readGuard(aid).attempts || 0) - 1) })
     // 没发出去：撤销目标占位（不标记已评）；页面 hidden 的跳过不占 10 分钟槽位，
     // 改成 3 分钟后到期，页面可见后能尽快补上（浏览器离线等其它 exit 12 仍按原 10 分钟节奏）
